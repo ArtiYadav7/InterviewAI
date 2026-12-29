@@ -517,7 +517,7 @@ def test_llm_timeout_is_sanitized(monkeypatch, capsys):
         raise requests.Timeout("synthetic private payload")
 
     monkeypatch.setattr(llm.requests, "post", timed_out)
-    with pytest.raises(llm.LLMError, match="Language model request failed") as error:
+    with pytest.raises(llm.LLMError, match="timed out") as error:
         llm.call_llm("synthetic prompt")
 
     assert "synthetic private payload" not in str(error.value)

@@ -12,6 +12,10 @@ st.title("🤖 AI Resume Interview Generator")
 st.write(
     "Upload your Resume and optionally paste a Job Description."
 )
+st.caption(
+    "Groq processes your extracted resume text and optional job description. "
+    "Remove any sensitive details you do not want to share before uploading."
+)
 
 # Resume upload
 resume_file = st.file_uploader(

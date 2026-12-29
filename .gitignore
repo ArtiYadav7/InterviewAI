@@ -17,8 +17,8 @@ env/
 temp_*
 temp/
 uploads/
-*.pdf
-*.docx
+*.[pP][dD][fF]
+*.[dD][oO][cC][xX]
 
 # Testing cache
 .pytest_cache/

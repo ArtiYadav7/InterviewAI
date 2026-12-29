@@ -60,8 +60,8 @@ def decode_response(output: str, stage: str) -> dict:
 def request_object(prompt: str, stage: str) -> dict:
     try:
         return decode_response(call_llm(prompt), stage)
-    except LLMError:
-        raise AnalysisOutputError(f"{stage} could not reach the language model or received a provider error.") from None
+    except LLMError as exc:
+        raise LLMError(exc.kind, stage=stage, retry_after=exc.retry_after) from None
 
 
 def resume_parser(state: ResumeState) -> dict:
