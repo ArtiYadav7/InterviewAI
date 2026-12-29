@@ -1,3 +1,4 @@
+import json
 from io import BytesIO
 from pathlib import Path
 from tempfile import SpooledTemporaryFile
@@ -16,6 +17,7 @@ import app
 import graph
 import llm
 import resume_parser as parser
+from analysis_schema import question_draft_schema
 
 
 PRIVATE_MARKER = "SYNTHETIC_PRIVATE_VALUE"
@@ -367,6 +369,10 @@ def test_provider_missing_credentials_before_any_http_call(fake_credentials, mon
         (429, b"SYNTHETIC_PRIVATE_VALUE", {"Retry-After": "SYNTHETIC_PRIVATE_VALUE"},
          "rate_limit", 429, None),
         (500, b"SYNTHETIC_PRIVATE_VALUE", {}, "provider", 502, None),
+        (400, b'{"error":{"param":"response_format","message":"SYNTHETIC_PRIVATE_VALUE"}}',
+         {}, "json_mode_unsupported", 502, None),
+        (400, b'{"error":{"code":"json_validate_failed","failed_generation":"SYNTHETIC_PRIVATE_VALUE"}}',
+         {}, "json_mode_rejected", 502, None),
         (200, b"SYNTHETIC_PRIVATE_VALUE", {}, "malformed", 502, None),
         (200, b'{"choices":[]}', {}, "malformed", 502, None),
         (200, b'{"error":"SYNTHETIC_PRIVATE_VALUE"}', {}, "malformed", 502, None),
@@ -404,11 +410,72 @@ def test_configurable_groq_model(fake_credentials, monkeypatch, model, expected)
 
     def post(*args, **kwargs):
         assert kwargs["json"]["model"] == expected
+        assert kwargs["json"]["response_format"] == {"type": "json_object"}
+        assert "JSON" in kwargs["json"]["messages"][0]["content"]
         assert kwargs["timeout"] == (5, 45)
         return response_with(200, b'{"choices":[{"message":{"content":"{}"}}]}')
 
     monkeypatch.setattr(llm.requests, "post", post)
-    assert llm.call_llm("synthetic prompt") == "{}"
+    assert llm.call_llm("synthetic prompt") == {}
+
+
+@pytest.mark.parametrize("finish_reason", ["stop", "length"])
+def test_completion_failure_diagnostics_are_sanitized(fake_credentials, monkeypatch, caplog, finish_reason):
+    monkeypatch.setenv("GROQ_MODEL", "openai/gpt-oss-20b")
+    content = f'{{"field": {PRIVATE_MARKER}'
+    if finish_reason == "length":
+        content = '{"field":"valid JSON even though the completion was cut off"}'
+    response = response_with(200, json.dumps({"choices": [{
+            "finish_reason": finish_reason,
+            "message": {"content": content, "reasoning": PRIVATE_MARKER},
+    }]}).encode())
+    monkeypatch.setattr(llm.requests, "post", lambda *args, **kwargs: response)
+
+    expected = llm.LLMError if finish_reason == "length" else llm.AnalysisOutputError
+    with pytest.raises(expected) as error:
+        llm.call_llm(PRIVATE_MARKER, stage="JD analyzer")
+
+    assert "stage=JD analyzer model=openai/gpt-oss-20b" in caplog.text
+    assert f"http_status=200 finish_reason={finish_reason} response_length={len(content)}" in caplog.text
+    assert PRIVATE_MARKER not in caplog.text
+    assert PRIVATE_MARKER not in str(error.value)
+    assert "synthetic-test-key" not in caplog.text
+    if finish_reason == "length":
+        assert error.value.kind == "truncated"
+        assert "truncated=True" in caplog.text
+    else:
+        assert "json_error=JSONDecodeError json_position=10 truncated=False" in caplog.text
+
+
+@pytest.mark.parametrize("failure", ["unsupported", "truncated", None])
+def test_strict_schema_request_has_no_unconstrained_fallback(fake_credentials, monkeypatch, failure):
+    schema = question_draft_schema(("technical", "behavioral", "project_based", "jd_specific"))
+    calls = []
+
+    def post(*args, **kwargs):
+        calls.append(kwargs["json"])
+        if failure == "unsupported":
+            return response_with(400, b'{"error":{"message":"This model does not support json_schema"}}')
+        finish = "length" if failure == "truncated" else "stop"
+        return response_with(200, json.dumps({
+            "choices": [{"finish_reason": finish, "message": {"content": json.dumps({
+                "technical": [], "behavioral": [], "project_based": [], "jd_specific": [],
+            })}}]
+        }).encode())
+
+    monkeypatch.setattr(llm.requests, "post", post)
+    if failure:
+        with pytest.raises(llm.LLMError) as error:
+            llm.call_llm("Return JSON.", output_schema=schema, max_completion_tokens=4096)
+        assert error.value.kind == ("schema_unsupported" if failure == "unsupported" else "truncated")
+    else:
+        result = llm.call_llm("Return JSON.", output_schema=schema, max_completion_tokens=4096)
+        assert result["project_based"] == []
+    assert len(calls) == 1
+    assert calls[0]["response_format"] == {
+        "type": "json_schema", "json_schema": {"name": "agent_output", "strict": True, "schema": schema},
+    }
+    assert calls[0]["max_completion_tokens"] == 4096
 
 
 @pytest.mark.parametrize(("kind", "status", "retry_after"), [
@@ -419,7 +486,7 @@ def test_configurable_groq_model(fake_credentials, monkeypatch, model, expected)
     ("malformed", 502, None),
 ])
 def test_required_provider_errors_survive_compiled_workflow(client, monkeypatch, kind, status, retry_after):
-    def provider_failure(prompt):
+    def provider_failure(prompt, *, stage):
         raise llm.LLMError(kind, retry_after=retry_after)
 
     monkeypatch.setattr(graph, "call_llm", provider_failure)

@@ -136,6 +136,84 @@ def mentions_skill(text: str, skill: str) -> bool:
     return any(mentions_phrase(text, alias) for alias in aliases)
 
 
+SKILL_HEADING = re.compile(
+    r"(?m)(?:^|(?<=[.;]))[ \t]*(required|preferred)[ \t]+(?:technical[ \t]+)?skills[ \t]*(?::|(?=\r?$))",
+    re.IGNORECASE,
+)
+SKILL_BULLET = re.compile(r"[ \t]*(?:[-*•]|\d+[.)])[ \t]+(.+)")
+SKILL_NAME = re.compile(r"[.\w+#][\w .+#/&()-]{0,47}")
+UNLISTABLE_PHRASE = re.compile(
+    r"\b(?:and|or|with|including|such as|years?|experience)\b|"
+    r"^(?:ignore|return|output|classify|mark|add|remove|build|manage|write|develop|work|use|know)\b",
+    re.IGNORECASE,
+)
+
+
+def labeled_jd_skills(description: str) -> dict[str, list[str]]:
+    """Read simple skill lists under explicit labels, leaving prose to the model."""
+    headings = list(SKILL_HEADING.finditer(description))
+    sections = {}
+    ambiguous = set()
+    for index, heading in enumerate(headings):
+        kind = heading.group(1).lower()
+        end = headings[index + 1].start() if index + 1 < len(headings) else len(description)
+        inline, _, body = description[heading.end():end].partition("\n")
+        inline = re.split(r"\.\s+", inline.strip(), maxsplit=1)[0]
+        entries = [inline] if inline else []
+        for line in body.splitlines():
+            if not line.strip():
+                continue
+            bullet = SKILL_BULLET.fullmatch(line)
+            if bullet is None:
+                break
+            entries.append(bullet.group(1))
+        skills = []
+        for entry in entries:
+            for part in re.split(r"[,;]", entry):
+                skill = re.sub(r"^and\s+", "", part.strip().rstrip(".;"), flags=re.I)
+                if skill and normalize_text(skill) not in {"none", "not specified"}:
+                    skills.append(skill)
+        if not entries or any(
+            not SKILL_NAME.fullmatch(skill)
+            or len(skill.split()) > 4
+            or UNLISTABLE_PHRASE.search(skill)
+            for skill in skills
+        ):
+            ambiguous.add(kind)
+        else:
+            sections.setdefault(kind, []).extend(skills)
+    return {kind: list(normalize_skills(skills).values()) for kind, skills in sections.items() if kind not in ambiguous}
+
+
+def validate_jd_requirements(requirements: JDRequirements, description: str) -> JDRequirements:
+    if requirements.job_title and not mentions_phrase(description, requirements.job_title):
+        raise AnalysisOutputError("JD analyzer returned a job title absent from the job description.")
+    extracted = {
+        "required": normalize_skills(requirements.required_skills),
+        "preferred": normalize_skills(requirements.preferred_skills),
+    }
+    if any(not mentions_skill(description, skill) for group in extracted.values() for skill in group.values()):
+        raise AnalysisOutputError("JD analyzer returned a skill absent from the job description.")
+
+    listed = {kind: normalize_skills(skills) for kind, skills in labeled_jd_skills(description).items()}
+    required = listed.get("required", {})
+    preferred = listed.get("preferred", {})
+    if required.keys() & preferred.keys():
+        raise AnalysisOutputError("The job description lists the same skill as both required and preferred.")
+
+    updates = {}
+    for kind, opposite in (("required", "preferred"), ("preferred", "required")):
+        extracted_group = extracted[kind]
+        if kind in listed:
+            if extracted_group.keys() - required.keys() - preferred.keys():
+                raise AnalysisOutputError(f"JD analyzer returned {kind} skills outside the explicit {kind} skills list.")
+            skills = listed[kind].values()
+        else:
+            skills = [skill for key, skill in extracted_group.items() if key not in listed.get(opposite, {})]
+        updates[f"{kind}_skills"] = list(skills)
+    return requirements.model_copy(update=updates)
+
+
 def experience_facts(profile: CandidateProfile) -> dict[str, str]:
     return {
         **{
@@ -188,11 +266,129 @@ def compare_skills(requirements: JDRequirements, profile: EnhancedProfile) -> JD
 
 
 QUESTION_TARGETS = {"technical": 8, "behavioral": 4, "project_based": 4, "jd_specific": 6}
+
+
+def provider_field_schema(field: dict) -> dict:
+    """Keep the supported types, enums, lists and nullable unions used by these contracts."""
+    schema = {key: field[key] for key in ("type", "enum") if key in field}
+    if "items" in field:
+        schema["items"] = provider_field_schema(field["items"])
+    if "anyOf" in field:
+        schema["anyOf"] = [provider_field_schema(option) for option in field["anyOf"]]
+    return schema
+
+
+def provider_object_schema(model: type[OutputModel]) -> dict:
+    fields = model.model_json_schema()["properties"]
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "required": list(fields),
+        "properties": {name: provider_field_schema(field) for name, field in fields.items()},
+    }
+
+
+def question_draft_schema(categories: tuple[str, ...]) -> dict:
+    draft = provider_object_schema(QuestionDraft)
+    fields = draft["properties"]
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "required": list(categories),
+        "properties": {
+            category: {
+                "type": "array",
+                "items": {
+                    **draft,
+                    "properties": {
+                        **fields,
+                        "category": {**fields["category"], "enum": [category]},
+                    },
+                },
+            }
+            for category in categories
+        },
+    }
+
+
 PAST_EXPERIENCE_CUE = re.compile(
     r"\byour (?:\w+ ){0,3}(?:experience|expertise|familiarity|prior|past|previous|use|work|implementation|deployment)\b"
-    r"|\byou (?:have )?(?:used|worked|deployed|implemented|built|managed)\b",
+    r"|\byou (?:have )?(?:used|worked|deployed|implemented|built|managed|stored|configured|secured|handled)\b",
     re.IGNORECASE,
 )
+QUESTION_CLAUSE = re.compile(
+    r"(?:^|,\s+)(?:(?:how|why|when|where|who)\s+|"
+    r"(?:what|which)(?!\s+(?:you|we|they|he|she|it)\b)(?:\s+[\w'-]+){0,6}\s+)?"
+    r"(?:am|is|are|was|were|do|does|did|can|could|will|would|should|have|has|had|might)\s+\w+",
+    re.IGNORECASE,
+)
+HYPOTHETICAL_QUESTION = re.compile(
+    r"(?:^|,\s+)(?:(?:how|what|which|why|when|where)\s+[\w -]*?)?(?:would|could|might)\s+you\b",
+    re.IGNORECASE,
+)
+UNVERIFIED_FEATURES = re.compile(
+    r"\b(?:credentials?|authentication|authorization|oauth|single sign-on|passwords?|"
+    r"production deployments?|ci/cd|redis|microservices|docker|kubernetes|aws|postgresql)\b",
+    re.IGNORECASE,
+)
+GENERIC_PROJECT_WORDS = {
+    "a", "an", "the", "of", "and", "for", "project", "system", "tool", "application",
+    "customer", "records", "data", "rest", "api", "model",
+}
+
+
+def final_clause(text: str) -> str:
+    return re.split(r"[.!?]\s+", text.rstrip("?.!"))[-1]
+
+
+def normalize_question_text(text: str) -> str:
+    """Repair punctuation only when the final clause has a question form."""
+    text = text.strip()
+    if not text or len(text.splitlines()) > 1 or text.endswith(("?", "!", "...")):
+        return text
+    if QUESTION_CLAUSE.search(final_clause(text)):
+        return text.removesuffix(".") + "?"
+    return text
+
+
+def project_fragment_matches(text: str, name: str) -> bool:
+    words = re.findall(r"[\w-]+", normalize_text(name))
+    return any(
+        (left not in GENERIC_PROJECT_WORDS or right not in GENERIC_PROJECT_WORDS)
+        and len(left) > 2 and len(right) > 2
+        and mentions_phrase(text, f"{left} {right}")
+        for left, right in zip(words, words[1:])
+    )
+
+
+def normalize_project_question(text: str, name: str, other_names: list[str]) -> str:
+    if (
+        text.endswith("?")
+        and not mentions_phrase(text, name)
+        and project_fragment_matches(text, name)
+        and not any(mentions_phrase(text, other) or project_fragment_matches(text, other) for other in other_names)
+    ):
+        # A context sentence preserves the original question's wording and tense.
+        return f"Project context: {name}. {text}"
+    return text
+
+
+def validate_question_text(text: str, reference: str, fact: str, project_name: str | None, stage: str) -> None:
+    sentence = final_clause(text)
+    if (
+        not text.endswith("?") or len(text.splitlines()) > 1
+        or not (QUESTION_CLAUSE.search(sentence) or re.search(r"(?:^|,\s+)(?:what|which|who)\s+\w+", sentence, re.I))
+    ):
+        raise AnalysisOutputError(f"{stage} returned text that is not an interview question.")
+    if project_name is not None and not mentions_phrase(text, project_name):
+        raise AnalysisOutputError(f"{stage} returned a question that omits its named project.")
+    if reference.startswith("skill:") and not mentions_skill(text, fact):
+        raise AnalysisOutputError(f"{stage} returned a question that omits its named skill.")
+    hypothetical = HYPOTHETICAL_QUESTION.search(sentence) and not PAST_EXPERIENCE_CUE.search(text)
+    if not hypothetical and any(
+        not mentions_skill(fact, feature.group()) for feature in UNVERIFIED_FEATURES.finditer(text)
+    ):
+        raise AnalysisOutputError(f"{stage} returned a question that assumes an unsupported feature or technology.")
 
 
 def validate_questions(
@@ -206,49 +402,67 @@ def validate_questions(
 
     facts = grounding_facts(profile, jd)
     confirmed = normalize_skills(jd.matched_skills) if jd else {}
+    minimums = {
+        "technical": 1,
+        "behavioral": int(bool(profile.work_experience or profile.projects)),
+        "project_based": int(bool(profile.projects)),
+        "jd_specific": int(bool(jd and (jd.required_skills or jd.preferred_skills))),
+    }
+    projects = {f"project:{index}": project.name for index, project in enumerate(profile.projects, 1)}
     result = {}
     seen = set()
     for category, items in value.items():
         if not isinstance(items, list):
             raise AnalysisOutputError(f"{stage} returned an invalid question list.")
         result[category] = []
-        for index, item in enumerate(items, 1):
-            model = QuestionDraft if drafts else InterviewQuestion
-            question = validate_output(model, item, stage).model_dump()
-            question_id = f"{category}-{index}"
-            if question.setdefault("id", question_id) != question_id:
-                raise AnalysisOutputError(f"{stage} returned an invalid question ID.")
-
-            reference = question["grounding_reference"]
-            if question["category"] != category or reference not in facts:
-                raise AnalysisOutputError(f"{stage} returned an invalid category or grounding reference.")
-            if (category == "jd_specific") != reference.startswith("jd:") or (
-                category == "project_based" and not reference.startswith("project:")
-            ):
-                raise AnalysisOutputError(f"{stage} returned grounding outside the question category.")
-
-            text = question["text"]
-            normalized = normalize_text(text).rstrip("?.! ")
-            if not normalized or normalized in seen or not text.endswith("?") or len(text.splitlines()) > 1:
-                raise AnalysisOutputError(f"{stage} returned an invalid or duplicate question.")
-            if reference.startswith("project:"):
-                project = profile.projects[int(reference.split(":")[1]) - 1]
-                if not mentions_phrase(text, project.name):
-                    raise AnalysisOutputError(f"{stage} returned a question that omits its named project.")
-            if reference.startswith("skill:") and not mentions_skill(text, facts[reference]):
-                raise AnalysisOutputError(f"{stage} returned a question that omits its named skill.")
-            if category == "jd_specific":
-                skill = facts[reference]
-                if not mentions_skill(text, skill):
-                    raise AnalysisOutputError(f"{stage} returned a question that omits its JD skill.")
-                if normalize_text(skill) not in confirmed and (
-                    not normalized.startswith("how would you ") or PAST_EXPERIENCE_CUE.search(text)
+        first_error = None
+        for item in items:
+            try:
+                model = QuestionDraft if drafts else InterviewQuestion
+                question = validate_output(model, item, stage).model_dump()
+                question_id = f"{category}-{len(result[category]) + 1}"
+                if question.setdefault("id", question_id) != question_id:
+                    raise AnalysisOutputError(f"{stage} returned an invalid question ID.")
+                reference = question["grounding_reference"]
+                if question["category"] != category or reference not in facts:
+                    raise AnalysisOutputError(f"{stage} returned an invalid category or grounding reference.")
+                if (category == "jd_specific") != reference.startswith("jd:") or (
+                    category == "project_based" and reference not in projects
                 ):
-                    raise AnalysisOutputError(f"{stage} returned a question that assumes an unconfirmed JD skill.")
+                    raise AnalysisOutputError(f"{stage} returned grounding outside the question category.")
 
+                text = question["text"]
+                project_name = projects.get(reference)
+                if drafts:
+                    text = normalize_question_text(text)
+                    if project_name is not None:
+                        text = normalize_project_question(
+                            text, project_name, [name for key, name in projects.items() if key != reference]
+                        )
+                fact = facts[reference]
+                validate_question_text(text, reference, fact, project_name, stage)
+                if category == "jd_specific":
+                    if not mentions_skill(text, fact):
+                        raise AnalysisOutputError(f"{stage} returned a question that omits its JD skill.")
+                    if normalize_text(fact) not in confirmed and (
+                        not normalize_text(text).startswith("how would you ") or PAST_EXPERIENCE_CUE.search(text)
+                    ):
+                        raise AnalysisOutputError(f"{stage} returned a question that assumes an unconfirmed JD skill.")
+
+                # Context is presentation only and must not bypass duplicate detection.
+                core = text.removeprefix(f"Project context: {project_name}. ")
+                normalized = normalize_text(core).rstrip("?.! ")
+                if normalized in seen:
+                    raise AnalysisOutputError(f"{stage} returned a duplicate question.")
+            except AnalysisOutputError as error:
+                if not drafts:
+                    raise
+                first_error = first_error or error
+                continue
             seen.add(normalized)
+            question["text"] = text
             result[category].append(question)
-
-    if not seen:
-        raise AnalysisOutputError(f"{stage} returned no usable questions.")
+        if len(result[category]) < minimums[category]:
+            detail = f" {first_error}" if first_error else ""
+            raise AnalysisOutputError(f"{stage} returned no usable {category} questions.{detail}")
     return result
