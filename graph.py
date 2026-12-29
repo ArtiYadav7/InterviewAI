@@ -1,227 +1,170 @@
 import json
-from typing import TypedDict
+import re
 
-from langgraph.graph import StateGraph, END
+from langgraph.graph import END, StateGraph
 
 from llm import call_llm
+from state import ResumeState
 
 
-# ---------------- STATE ----------------
-class ResumeState(TypedDict):
-    resume_text: str
-    profile: dict
-    enhanced_profile: dict
-    questions: dict
-    final_output: dict
+class AnalysisOutputError(ValueError):
+    """A stage did not produce usable analysis data."""
 
 
-# ---------------- AGENT 1 ----------------
-def resume_parser(state):
+def require_object(value: object, stage: str) -> dict:
+    if not isinstance(value, dict) or not value or "error" in value or "raw_output" in value:
+        raise AnalysisOutputError(f"{stage} did not return a usable JSON object.")
+    return value
 
-    text = state["resume_text"]
 
-    prompt = f"""
-    Extract structured resume data from this resume.
+def reject_non_json_number(value: str) -> None:
+    raise ValueError(f"{value} is not a valid JSON number.")
 
-    Resume:
-    {text}
 
-    Return ONLY valid JSON.
-    """
+def decode_response(output: str, stage: str) -> dict:
+    if not isinstance(output, str):
+        raise AnalysisOutputError(f"{stage} did not return text.")
 
-    output = call_llm(prompt)
+    cleaned = output.strip()
+    fence = re.fullmatch(
+        r"```(?:json)?[ \t]*\r?\n(.*?)\r?\n```",
+        cleaned,
+        re.IGNORECASE | re.DOTALL,
+    )
+    if fence:
+        cleaned = fence.group(1)
 
     try:
-        cleaned = output.replace("```json", "").replace("```", "").strip()
-        parsed = json.loads(cleaned)
+        result = json.loads(cleaned, parse_constant=reject_non_json_number)
+    except ValueError as exc:
+        raise AnalysisOutputError(f"{stage} returned malformed JSON.") from exc
 
-    except Exception as e:
-        parsed = {
-        "error": str(e),
-        "raw_output": output
-    }
-
-    return {
-    "profile": parsed
-}
+    return require_object(result, stage)
 
 
-# ---------------- AGENT 2 ----------------
-def skill_analyzer(state: ResumeState):
+def question_categories(has_jd: bool) -> tuple[str, ...]:
+    categories = ("technical", "behavioral", "project_based")
+    if has_jd:
+        return (*categories, "jd_specific")
+    return categories
 
-    profile = state.get("profile", {})
 
+def require_questions(value: object, has_jd: bool, stage: str) -> dict:
+    questions = require_object(value, stage)
+    categories = question_categories(has_jd)
+    if set(questions) != set(categories):
+        raise AnalysisOutputError(f"{stage} returned unexpected or missing question categories.")
+
+    for category in categories:
+        items = questions[category]
+        if not isinstance(items, list) or not items or any(
+            not isinstance(item, str) or not item.strip() for item in items
+        ):
+            raise AnalysisOutputError(f"{stage} returned unusable questions in {category}.")
+    return questions
+
+
+def resume_parser(state: ResumeState) -> dict:
     prompt = f"""
-    Analyze and improve this candidate profile.
+Extract structured candidate information from the resume below.
+Return only a JSON object with the candidate's experience, projects,
+education, certifications, and explicitly listed skills where available.
 
-    Add inferred skills if needed.
-
-    Return ONLY valid JSON.
-
-    Profile:
-    {json.dumps(profile)}
-    """
-
-    output = call_llm(prompt)
-
-    # Remove markdown formatting
-    try:
-        cleaned = output.replace("```json", "").replace("```", "").strip()
-        parsed = json.loads(cleaned)
-
-    except Exception as e:
-        parsed = {
-        "error": str(e),
-        "raw_output": output
-    }
-
-    return {
-    "profile": parsed
-}
+Resume:
+{state["resume_text"]}
+"""
+    return {"profile": decode_response(call_llm(prompt), "Resume parser")}
 
 
-# ---------------- AGENT 3 ----------------
-def interview_generator(state: ResumeState):
-
-    profile = state.get("enhanced_profile", {})
-    jd_analysis = state.get("jd_analysis", {})
-    jd = state.get("job_description", "")
-
-
+def skill_analyzer(state: ResumeState) -> dict:
     prompt = f"""
-You are an AI interviewer.
+Analyze the candidate profile below. Preserve its factual information.
+Separate explicitly listed skills from skills inferred from the profile.
+Return only an enhanced candidate profile as a JSON object.
 
-Generate interview questions STRICTLY based on the candidate profile.
+Candidate profile:
+{json.dumps(state["profile"])}
+"""
+    return {"enhanced_profile": decode_response(call_llm(prompt), "Skill analyzer")}
 
-Use:
-- candidate skills
-- projects
-- experience
-- certifications
-- Job description
-- Missing skills
 
-Do NOT generate generic questions.
+def jd_analyzer(state: ResumeState) -> dict:
+    prompt = f"""
+Compare the candidate profile with the job description.
+Return only a JSON object with requirements, matched_skills, missing_skills,
+and jd_summary. Treat skills unsupported by the profile as gaps in evidence.
 
-Create:
-- 10 technical questions
-- 10 behavioral questions
-- 10 project-based questions
-- 10 JD-specific Questions
+Candidate profile:
+{json.dumps(state["enhanced_profile"])}
 
-Return ONLY valid JSON.
+Job description:
+{state["job_description"].strip()}
+"""
+    return {"jd_analysis": decode_response(call_llm(prompt), "JD analyzer")}
 
-Candidate Profile:
-{json.dumps(profile)}
+
+def jd_context(state: ResumeState) -> str:
+    jd = state["job_description"].strip()
+    if not jd:
+        return "No job description was supplied."
+    return f"""
+Job description:
+{jd}
+
+JD analysis:
+{json.dumps(state["jd_analysis"])}
 """
 
-    output = call_llm(prompt)
 
-    try:
-        cleaned = output.replace("```json", "").replace("```", "").strip()
-        parsed = json.loads(cleaned)
-
-    except Exception as e:
-        parsed = {
-        "error": str(e),
-        "raw_output": output
-    }
-
-    return {
-    "profile": parsed
-}
-
-
-
-# ---------------- AGENT 4 ----------------
-def critic(state: ResumeState):
-
-    questions = state.get("questions", {})
-
+def interview_generator(state: ResumeState) -> dict:
+    has_jd = bool(state["job_description"].strip())
+    categories = ", ".join(question_categories(has_jd))
     prompt = f"""
-Improve these interview questions.
+Generate personalized interview questions grounded in the candidate's skills,
+experience and projects. When a job description is supplied, use its
+requirements and the JD analysis to write JD-specific questions.
+Return only a JSON object with exactly these keys: {categories}.
+Provide 10 interview questions per category as a list of non-empty strings.
 
-Rules:
-- DO NOT replace the original questions
-- DO NOT generate generic interview questions
-- ONLY improve clarity and remove duplicates
-- Keep questions resume-specific
+Candidate profile:
+{json.dumps(state["enhanced_profile"])}
 
-Return ONLY valid JSON.
-
-Questions:
-{json.dumps(questions)}
+{jd_context(state)}
 """
-
-    output = call_llm(prompt)
-
-    try:
-        cleaned = output.replace("```json", "").replace("```", "").strip()
-        parsed = json.loads(cleaned)
-
-    except Exception as e:
-        parsed = {
-        "error": str(e),
-        "raw_output": output
-    }
-
-    return {
-    "profile": parsed
-}
+    questions = decode_response(call_llm(prompt), "Interview generator")
+    return {"questions": require_questions(questions, has_jd, "Interview generator")}
 
 
-
-# ---------------- AGENT 5 ----------------
-def jd_analyzer(state: ResumeState):
-
-    profile = state.get("enhanced_profile", {})
-    jd = state.get("job_description", "")
-
+def critic(state: ResumeState) -> dict:
+    has_jd = bool(state["job_description"].strip())
+    categories = ", ".join(question_categories(has_jd))
     prompt = f"""
-    Compare the candidate profile with the Job Description.
+Review the original interview questions for clarity and duplicates.
+Preserve their candidate-specific details, intent, and categories.
+Keep each category populated and retain relevant links to the job description.
+Return only a JSON object with exactly these keys: {categories}.
+Each value must be a list of non-empty question strings.
 
-    Candidate Profile:
-    {json.dumps(profile)}
+Original questions:
+{json.dumps(state["questions"])}
 
-    Job Description:
-    {jd}
+Candidate profile:
+{json.dumps(state["enhanced_profile"])}
 
-    Return ONLY valid JSON in this format:
-
-    {{
-        "matched_skills": [],
-        "missing_skills": [],
-        "jd_summary": ""
-    }}
-    """
-
-    output = call_llm(prompt)
-
-    try:
-
-        output = output.replace("```json", "")
-        output = output.replace("```", "")
-        output = output.strip()
-
-        parsed = json.loads(output)
-
-    except Exception as e:
-
-        parsed = {
-            "error": str(e),
-            "raw_output": output
-        }
-
-    return {
-        "jd_analysis": parsed
-    }
+{jd_context(state)}
+"""
+    questions = decode_response(call_llm(prompt), "Critic")
+    return {"final_output": require_questions(questions, has_jd, "Critic")}
 
 
-# ---------------- BUILD GRAPH ----------------
+def next_after_skills(state: ResumeState) -> str:
+    if state["job_description"].strip():
+        return "jd_analyzer"
+    return "interview_generator"
+
+
 def build_graph():
-
     graph = StateGraph(ResumeState)
-
     graph.add_node("resume_parser", resume_parser)
     graph.add_node("skill_analyzer", skill_analyzer)
     graph.add_node("jd_analyzer", jd_analyzer)
@@ -229,13 +172,13 @@ def build_graph():
     graph.add_node("critic", critic)
 
     graph.set_entry_point("resume_parser")
-
     graph.add_edge("resume_parser", "skill_analyzer")
-    graph.add_edge("skill_analyzer", "jd_analyzer")
+    graph.add_conditional_edges(
+        "skill_analyzer",
+        next_after_skills,
+        ["jd_analyzer", "interview_generator"],
+    )
     graph.add_edge("jd_analyzer", "interview_generator")
     graph.add_edge("interview_generator", "critic")
     graph.add_edge("critic", END)
-
-
     return graph.compile()
-

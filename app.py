@@ -1,8 +1,10 @@
-from fastapi import FastAPI, UploadFile, File
 import shutil
-from fastapi import Form
-from graph import build_graph
+
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+
+from graph import AnalysisOutputError, build_graph, require_object, require_questions
 from resume_parser import extract_text
+from state import ResumeState
 
 app = FastAPI()
 
@@ -27,17 +29,28 @@ async def analyze(
 
     text = extract_text(path)
 
-    result = workflow.invoke({
+    jd = job_description.strip()
+    initial_state: ResumeState = {
         "resume_text": text,
-        "job_description": job_description,
+        "job_description": jd,
         "profile": {},
         "enhanced_profile": {},
+        "jd_analysis": None,
         "questions": {},
         "final_output": {}
-    })
+    }
+
+    try:
+        result = require_object(workflow.invoke(initial_state), "Analysis workflow")
+        profile = require_object(result.get("enhanced_profile"), "Candidate profile")
+        questions = require_questions(result.get("final_output"), bool(jd), "Interview questions")
+        jd_analysis = require_object(result.get("jd_analysis"), "JD analysis") if jd else None
+    except AnalysisOutputError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     return {
         "success": True,
-        "candidate_profile": result["enhanced_profile"],
-        "interview_questions": result["final_output"]
+        "candidate_profile": profile,
+        "jd_analysis": jd_analysis,
+        "interview_questions": questions,
     }
