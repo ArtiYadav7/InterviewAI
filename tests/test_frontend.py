@@ -7,6 +7,7 @@ import requests
 from streamlit.testing.v1 import AppTest
 
 import frontend
+import frontend_ui
 from frontend_results import AnalysisResult, REVIEW_LABELS, jd_markdown, metrics, preparation_report
 
 
@@ -154,6 +155,41 @@ def test_input_limits_and_signature_cover_file_bytes_and_jd():
     assert "10 MiB" in frontend.validate_inputs(resume("same.pdf", b"x", size=11 * 1024 * 1024), "")
     assert "15,000" in frontend.validate_inputs(a, "x" * 15_001)
     assert "empty" in frontend.validate_inputs(resume("empty.docx", b""), "")
+
+
+def test_redesigned_cards_escape_candidate_text_and_number_questions(monkeypatch):
+    payload = deepcopy(RESULT)
+    payload["candidate_profile"]["name"] = "<img src=test>"
+    payload["candidate_profile"]["explicit_skills"] = ["Python", "<script>"]
+    payload["interview_questions"]["technical"].append({
+        **QUESTION, "id": "technical-2", "text": "How would you validate input with < and > characters?",
+    })
+    result = AnalysisResult.model_validate(payload)
+    rendered = []
+    monkeypatch.setattr(frontend_ui.st, "html", rendered.append)
+
+    frontend_ui.overview(result.candidate_profile)
+    frontend_ui.skills(result.candidate_profile)
+    frontend_ui.interview_questions(result.interview_questions["technical"], {"project:1": "Beacon"})
+
+    assert "&lt;img src=test&gt;" in rendered[0]
+    assert "&lt;script&gt;" in rendered[1]
+    assert all("<script>" not in html and "<img src=test>" not in html for html in rendered)
+    assert ">01</span>" in rendered[2] and ">02</span>" in rendered[2]
+    assert "Intermediate" in rendered[2] and "project:1 — Beacon" in rendered[2]
+    assert "&lt; and &gt;" in rendered[2]
+
+
+def test_redesigned_jd_coverage_and_no_jd_navigation(monkeypatch):
+    result = AnalysisResult.model_validate(RESULT)
+    rendered = []
+    monkeypatch.setattr(frontend_ui.st, "html", rendered.append)
+    frontend_ui.jd_match(result.jd_analysis)
+    frontend_ui.jd_match(None)
+    assert 'max="100" value="50"' in rendered[0]
+    assert "Confirmed matches" in rendered[0] and "Skills with insufficient evidence" in rendered[0]
+    assert 'href="#start-analysis"' in rendered[1]
+    assert "<progress" not in rendered[1]
 
 
 def test_apptest_renders_results_and_clears_stale_input_without_extra_requests(monkeypatch):

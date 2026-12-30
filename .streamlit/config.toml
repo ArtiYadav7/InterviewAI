@@ -1,6 +1,17 @@
+[client]
+toolbarMode = "viewer"
+
 [theme]
-primaryColor = "#2867B8"
+primaryColor = "#225DB0"
 font = "sans-serif"
 
+[theme.light]
+backgroundColor = "#F5F7FB"
+secondaryBackgroundColor = "#E9EFF8"
+textColor = "#172A44"
+
 [theme.dark]
-primaryColor = "#75ACF4"
+primaryColor = "#275FAC"
+backgroundColor = "#0D1625"
+secondaryBackgroundColor = "#172537"
+textColor = "#E8EFF9"

@@ -1,5 +1,5 @@
 from hashlib import sha256
-from pathlib import PureWindowsPath
+from pathlib import Path, PureWindowsPath
 
 import requests
 import streamlit as st
@@ -9,14 +9,11 @@ from frontend_results import (
     AnalysisResult,
     LIMITATIONS,
     REVIEW_LABELS,
-    jd_markdown,
     metrics,
-    overview_markdown,
     preparation_report,
     question_groups,
-    questions_markdown,
-    skills_markdown,
 )
+from frontend_ui import feature_highlights, interview_questions, jd_match, overview, sidebar, skills
 from llm import retry_after_header
 
 
@@ -127,52 +124,69 @@ def clear_results():
 
 
 def show_results(result: AnalysisResult):
-    st.header("Interview preparation")
-    summary = metrics(result)
-    for column, (label, value) in zip(st.columns(len(summary)), summary.items()):
-        column.metric(label, value, border=True)
+    with st.container(key="iai-results"):
+        st.header("Interview preparation", anchor="interview-results")
+        with st.container(horizontal=True, key="iai-actions"):
+            st.download_button(
+                "Download preparation report",
+                preparation_report(result),
+                file_name="interviewai-preparation.md",
+                mime="text/markdown",
+                on_click="ignore",
+                icon=":material/download:",
+            )
+            st.button("Clear results", on_click=clear_results, icon=":material/restart_alt:")
 
-    overview, skills, jd, questions = st.tabs(["Overview", "Skill Analysis", "JD Match", "Interview Questions"])
-    with overview:
-        st.markdown(overview_markdown(result.candidate_profile))
-    with skills:
-        st.markdown(skills_markdown(result.candidate_profile))
-    with jd:
-        st.markdown(jd_markdown(result.jd_analysis))
-    with questions:
-        st.caption(REVIEW_LABELS[result.review_status])
-        facts = grounding_facts(result.candidate_profile, result.jd_analysis)
-        for label, items in question_groups(result):
-            with st.expander(f"{label} ({len(items)})", expanded=label == "Technical"):
-                st.markdown(questions_markdown(items, facts))
-        st.caption(LIMITATIONS)
+        summary = metrics(result)
+        with st.container(key="iai-metrics"):
+            for column, (label, value) in zip(st.columns(len(summary)), summary.items()):
+                column.metric(label, value, border=True)
 
-    st.download_button(
-        "Download preparation report",
-        preparation_report(result),
-        file_name="interviewai-preparation.md",
-        mime="text/markdown",
-        on_click="ignore",
-        icon=":material/download:",
-    )
-    st.button("Clear results", on_click=clear_results)
+        overview_tab, skills_tab, jd_tab, questions_tab = st.tabs(
+            ["Overview", "Skill Analysis", "JD Match", "Interview Questions"],
+        )
+        with overview_tab:
+            overview(result.candidate_profile)
+        with skills_tab:
+            skills(result.candidate_profile)
+        with jd_tab:
+            jd_match(result.jd_analysis)
+        with questions_tab:
+            st.caption(REVIEW_LABELS[result.review_status])
+            facts = grounding_facts(result.candidate_profile, result.jd_analysis)
+            for label, items in question_groups(result):
+                with st.expander(f"{label} ({len(items)})", expanded=label == "Technical"):
+                    interview_questions(items, facts)
+            st.caption(LIMITATIONS)
 
 
 def main():
-    st.set_page_config(page_title="InterviewAI", page_icon=":material/work:", layout="wide")
-    st.title("InterviewAI")
-    st.write("AI-powered personalized interview preparation.")
+    st.set_page_config(
+        page_title="InterviewAI", page_icon=":material/work:", layout="wide", initial_sidebar_state="auto",
+    )
+    st.html(Path(__file__).with_name(".streamlit") / "interviewai.css")
+    with st.container(key="iai-brand", gap="xxsmall"):
+        st.title("InterviewAI")
+        st.html("""
+            <p class="iai-tagline">AI-powered personalized interview preparation.</p>
+            <p class="iai-intro">Build a practice plan around your experience and the skills your target role calls for.</p>
+        """)
+    feature_highlights()
 
-    with st.container(border=True):
-        st.subheader("Resume and target role")
-        resume = st.file_uploader(
-            "Resume", type=["pdf", "docx"], max_upload_size=MAX_RESUME_MIB,
-            help="Upload a text-based PDF or DOCX up to 10 MiB.",
-        )
-        job_description = st.text_area(
-            "Job description (optional)", height=160, max_chars=MAX_JD_CHARS,
-            help="Up to 15,000 characters. Include the role’s required and preferred skills when available.",
-        )
+    with st.container(border=True, key="iai-setup"):
+        st.subheader("Start an analysis", anchor="start-analysis")
+        upload_column, jd_column = st.columns([1, 1.3], gap="medium")
+        with upload_column:
+            resume = st.file_uploader(
+                "Resume", type=["pdf", "docx"], max_upload_size=MAX_RESUME_MIB,
+                help="Upload a text-based PDF or DOCX up to 10 MiB.",
+            )
+        with jd_column:
+            job_description = st.text_area(
+                "Job description (optional)", height=135, max_chars=MAX_JD_CHARS,
+                placeholder="Paste the job description, including any required and preferred skills.",
+                help="Up to 15,000 characters.",
+            )
         st.caption(
             "Groq processes the extracted resume text and any job description you submit. "
             "Remove sensitive details you don’t want to share."
@@ -185,7 +199,7 @@ def main():
             clear_results()
 
         if st.button(
-            "Analyze and Generate Interview Questions", type="primary",
+            "Analyze and Generate Interview Questions", type="primary", icon=":material/auto_awesome:",
             disabled=signature is None or st.session_state.get("analyzing", False),
         ):
             clear_results()
@@ -206,6 +220,7 @@ def main():
     result = st.session_state.get("analysis_result")
     if result is not None:
         show_results(result)
+    sidebar(has_results=result is not None)
 
 
 if __name__ == "__main__":
