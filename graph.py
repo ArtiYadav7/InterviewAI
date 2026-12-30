@@ -1,4 +1,5 @@
 import json
+import logging
 import re
 from collections import Counter
 
@@ -27,7 +28,11 @@ from analysis_schema import (
     validate_questions,
 )
 from llm import LLMError, call_llm
+from resume_evaluation import UnavailableEvaluation, evaluate_resume
 from state import ResumeState
+
+
+logger = logging.getLogger(__name__)
 
 
 def require_object(value: object, stage: str) -> dict:
@@ -176,10 +181,15 @@ an explicit skill, name that skill in the question.
 
 Include distinct questions. Do not assume the candidate implemented a feature,
 used a technology, or performed a responsibility without supporting evidence.
-Use "How would you" for unfamiliar skills or scenarios. Treat inferred skills
-as tentative. Keep each question on one line and omit answers.
+Ask about a past action only if the cited work or project description explicitly
+documents that action and its details. Keep the wording close to the evidence.
+Listing or inferring a skill, or matching a JD requirement, does not establish
+that the candidate used it in practice. Use neutral knowledge questions or
+"How would you" for unverified scenarios. Do not assume collaboration, ticket
+prioritization, or high-pressure work from a project or role title. Keep each
+question on one line and omit answers.
 Examples are format guidance only. With a project named Transit Ridership
-Dashboard that mentions monthly charts, a valid question is "For the Transit
+Dashboard that says you prepared monthly charts, a valid question is "For the Transit
 Ridership Dashboard project, how did you prepare the monthly charts?"
 "How did you manage database credentials in your dashboard." is invalid because
 it omits the exact name, assumes credentials were managed, and ends in a period.
@@ -195,7 +205,9 @@ Grounding catalog: {json.dumps(grounding_facts(profile, jd))}
     questions = request_object(
         prompt, stage, output_schema=question_draft_schema(tuple(targets)), max_completion_tokens=4096,
     )
-    return {"questions": validate_questions(questions, profile, jd, stage, drafts=True)}
+    return {"questions": validate_questions(
+        questions, profile, jd, stage, resume_text=state["resume_text"], drafts=True,
+    )}
 
 
 # Only articles and polite filler may change without altering the word sequence.
@@ -205,7 +217,10 @@ def question_content(text: str) -> list[str]:
 
 
 def critic(state: ResumeState) -> dict:
-    original = state["questions"]
+    profile = EnhancedProfile.model_validate(state["enhanced_profile"])
+    jd = JDAnalysis.model_validate(state["jd_analysis"]) if state["jd_analysis"] is not None else None
+    resume_text = state["resume_text"]
+    original = validate_questions(state["questions"], profile, jd, "Critic input", resume_text=resume_text)
     fallback = {"final_output": original, "review_status": "fallback"}
     prompt = f"""
 Review for relevance, clarity, duplication, personalization, suitable difficulty,
@@ -218,7 +233,9 @@ string text. If no safe edits are needed, return {{"edits": []}}. Do not return
 replacement sets, new questions, annotations, or changes to category,
 difficulty or grounding. Keep the exact project or skill name already in the
 question, preserve hypothetical wording, and end questions with a question mark.
-Do not introduce experience or features absent from the evidence.
+Do not turn a hypothetical into a past experience question. Keep supported
+past actions tied to the cited description. Listed, inferred, and JD-required
+skills alone are not evidence of practical experience.
 
 Original questions: {json.dumps(original)}
 Candidate profile: {json.dumps(state["enhanced_profile"])}
@@ -266,13 +283,27 @@ JD analysis: {json.dumps(state["jd_analysis"])}
         category: [{**item, "text": accepted.get(item["id"], item["text"])} for item in group]
         for category, group in original.items()
     }
-    profile = EnhancedProfile.model_validate(state["enhanced_profile"])
-    jd = JDAnalysis.model_validate(state["jd_analysis"]) if state["jd_analysis"] is not None else None
     try:
-        result = validate_questions(result, profile, jd, "Critic")
+        result = validate_questions(result, profile, jd, "Critic", resume_text=resume_text)
     except AnalysisOutputError:
         return fallback
     return {"final_output": result, "review_status": "reviewed" if len(accepted) == len(edits) else "partial"}
+
+
+def resume_evaluator(state: ResumeState) -> dict:
+    try:
+        profile = validate_output(CandidateProfile, state["profile"], "Candidate profile")
+        evaluation = evaluate_resume(state["resume_text"], profile, request_object)
+    except LLMError as exc:
+        logger.warning("Resume evaluation unavailable (provider: %s)", exc.kind)
+        evaluation = UnavailableEvaluation()
+    except AnalysisOutputError:
+        logger.warning("Resume evaluation unavailable (invalid output)")
+        evaluation = UnavailableEvaluation()
+    except Exception:
+        logger.warning("Resume evaluation unavailable (unexpected failure)")
+        evaluation = UnavailableEvaluation()
+    return {"resume_evaluation": evaluation.model_dump()}
 
 
 def next_after_skills(state: ResumeState) -> str:
@@ -288,6 +319,7 @@ def build_graph():
     graph.add_node("jd_analyzer", jd_analyzer)
     graph.add_node("interview_generator", interview_generator)
     graph.add_node("critic", critic)
+    graph.add_node("resume_evaluator", resume_evaluator)
 
     graph.set_entry_point("resume_parser")
     graph.add_edge("resume_parser", "skill_analyzer")
@@ -298,5 +330,6 @@ def build_graph():
     )
     graph.add_edge("jd_analyzer", "interview_generator")
     graph.add_edge("interview_generator", "critic")
-    graph.add_edge("critic", END)
+    graph.add_edge("critic", "resume_evaluator")
+    graph.add_edge("resume_evaluator", END)
     return graph.compile()

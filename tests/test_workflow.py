@@ -11,6 +11,8 @@ from fastapi.testclient import TestClient
 import app
 import graph
 import llm
+from frontend_results import AnalysisResult
+from resume_evaluation import STAGE
 from analysis_schema import (
     AnalysisOutputError,
     JDRequirements,
@@ -23,14 +25,18 @@ from analysis_schema import (
 from state import ResumeState
 
 
-RESUME_TEXT = "Jules Example built Beacon with Python and designed REST endpoints."
+BEACON_DETAILS = (
+    "Tested Beacon Python endpoints. Handled feedback on Beacon. "
+    "Chose the architecture for Beacon. Measured latency in Beacon."
+)
+RESUME_TEXT = f"Jules Example built Beacon with Python and designed REST endpoints. {BEACON_DETAILS}"
 PROFILE = {
     "name": "Jules Example",
     "professional_summary": "Built Beacon with Python.",
     "education": [],
     "work_experience": [],
     "technical_skills": ["Python"],
-    "projects": [{"name": "Beacon", "summary": "Designed REST endpoints in Python."}],
+    "projects": [{"name": "Beacon", "summary": f"Designed REST endpoints in Python. {BEACON_DETAILS}"}],
     "certifications": [],
 }
 SKILL_ANALYSIS = {
@@ -101,11 +107,20 @@ def block_real_llm_calls(monkeypatch):
 
 @pytest.fixture
 def compile_with_mock(monkeypatch):
-    def compile_workflow(replies):
+    def compile_workflow(replies, *, review_resume=None, evaluation_prompts=None):
         pending = iter(replies)
         prompts = []
 
         def respond(prompt, *, stage, **completion_options):
+            if stage == STAGE:
+                if evaluation_prompts is not None:
+                    evaluation_prompts.append((prompt, completion_options))
+                if isinstance(review_resume, Exception):
+                    raise review_resume
+                return (
+                    {"clear_activity": [], "improve_activity": []}
+                    if review_resume is None else review_resume
+                )
             prompts.append(prompt)
             reply = next(pending)
             if isinstance(reply, Exception):
@@ -175,6 +190,7 @@ def state_for(jd="", resume=RESUME_TEXT) -> ResumeState:
         "questions": {},
         "final_output": {},
         "review_status": None,
+        "resume_evaluation": None,
     }
 
 
@@ -558,6 +574,80 @@ def test_missing_jd_skill_questions_require_hypothetical_named_skill(question, c
         workflow.invoke(state_for(JD))
 
 
+@pytest.mark.parametrize(("category", "reference", "unsupported", "hypothetical"), [
+    ("technical", "skill:1", "Can you describe a Python script you have written to automate a task?",
+     "How would you write a Python script to automate a task?"),
+    ("technical", "skill:1", "How have you utilized Python libraries for data analysis in your projects?",
+     "How would you use Python libraries to process and validate data?"),
+    ("project_based", "project:1", "For the Campus Dashboard project, how did you collaborate with classmates?",
+     "For the Campus Dashboard project, how would you divide tasks if working with classmates?"),
+    ("technical", "work:1", "How did you prioritize tickets during your internship?",
+     "How would you prioritize support tickets with competing deadlines?"),
+    ("behavioral", "work:1", "What was your approach to ticket prioritization during the internship?",
+     "How would you decide which support tickets to prioritize?"),
+    ("behavioral", "work:1", "Can you share an example of how you handled a high-pressure situation?",
+     "How would you handle competing priorities if several support tickets arrived at once?"),
+    ("jd_specific", "jd:required:1", "How did you use Python libraries to analyze data in your projects?",
+     "How would you use Python libraries to analyze data?"),
+])
+def test_phase_6d_premises_are_filtered_before_critic_fallback(
+    category, reference, unsupported, hypothetical, compile_with_mock,
+):
+    with_jd = category == "jd_specific"
+    profile = {
+        **PROFILE,
+        "name": None,
+        "professional_summary": "",
+        "work_experience": [{"role": "Intern", "summary": "Resolved 42 support tickets."}],
+        "projects": [{"name": "Campus Dashboard", "summary": "Helped prepare a dashboard for a class project."}],
+    }
+    resume = "Skills: Python\nProjects: Campus Dashboard\nHelped prepare a dashboard for a class project.\n"
+    resume += "Internship: Resolved 42 support tickets."
+    drafts = {
+        "technical": [{**QUESTIONS["technical"][0], "text": "How did you resolve 42 support tickets?",
+                       "grounding_reference": "work:1"}],
+        "behavioral": [{**QUESTIONS["behavioral"][0], "text": "How would you ask for support on the Campus Dashboard project?"}],
+        "project_based": [{**QUESTIONS["project_based"][0], "text": "How would you extend the Campus Dashboard project?"}],
+    }
+    if with_jd:
+        drafts["jd_specific"] = []
+    template = {"category": category, "difficulty": "intermediate", "grounding_reference": reference}
+    drafts[category] = [{**template, "text": unsupported}, {**template, "text": hypothetical}, *drafts[category]]
+    replies = [profile, {"inferred_skills": []}]
+    if with_jd:
+        replies.append(JD_REQUIREMENTS)
+    workflow, prompts = compile_with_mock([*replies, drafts, {"edits": [
+        {"id": f"{category}-1", "text": unsupported},
+    ]}])
+    result = workflow.invoke(state_for(JD if with_jd else "", resume))
+    assert result["review_status"] == "fallback"
+    assert result["final_output"] == result["questions"]
+    assert result["final_output"][category][0] == {**template, "text": hypothetical, "id": f"{category}-1"}
+    assert "How did you resolve 42 support tickets?" in [q["text"] for q in result["final_output"]["technical"]]
+    assert unsupported not in prompts[-1]
+
+
+def test_past_skill_question_needs_application_in_extracted_resume(compile_with_mock):
+    questions = deepcopy(QUESTIONS)
+    questions["technical"] = [
+        {**questions["technical"][0], "text": "How did you use Python to validate records?",
+         "grounding_reference": "skill:1"},
+        *questions["technical"],
+    ]
+    profile = deepcopy(PROFILE)
+    profile["projects"][0]["summary"] += " Used Python to validate records."
+    replies = [profile, SKILL_ANALYSIS, questions, NO_EDITS]
+    workflow, _ = compile_with_mock(replies)
+    result = workflow.invoke(state_for())
+    assert len(result["final_output"]["technical"]) == 1
+    workflow, _ = compile_with_mock(replies)
+    result = workflow.invoke(state_for(resume=RESUME_TEXT + " Never used Python to validate records."))
+    assert len(result["final_output"]["technical"]) == 1
+    workflow, _ = compile_with_mock(replies)
+    result = workflow.invoke(state_for(resume=RESUME_TEXT + " Used Python to validate records."))
+    assert result["final_output"]["technical"][0]["text"] == "How did you use Python to validate records?"
+
+
 def test_critic_preserves_metadata_and_rejects_unsafe_edits(compile_with_mock):
     original = with_ids(QUESTIONS)
     review = {"edits": [
@@ -643,7 +733,15 @@ def test_api_success_uses_compiled_workflow(jd, post_resume, compile_with_mock, 
     response = post_resume(jd)
 
     assert response.status_code == 200
-    assert response.json() == {
+    body = response.json()
+    assert AnalysisResult.model_validate(body).success
+    evaluation = body.pop("resume_evaluation")
+    assert evaluation["status"] == "completed"
+    assert evaluation["score_interpretation"]
+    assert evaluation["recommendations"]
+    assert evaluation["bullet_improvements"] == []
+    assert evaluation["ats_readability"]["best_practices"]
+    assert body == {
         "success": True,
         "candidate_profile": ENHANCED_PROFILE,
         "jd_analysis": JD_ANALYSIS if has_jd else None,
@@ -652,6 +750,57 @@ def test_api_success_uses_compiled_workflow(jd, post_resume, compile_with_mock, 
     }
     assert json.dumps(RESUME_TEXT) in prompts[0]
     assert len(prompts) == (5 if has_jd else 4)
+
+
+def test_evaluation_uses_same_resume_evidence_on_both_routes(compile_with_mock):
+    evaluations = []
+    evaluator_prompts = []
+    for jd in ("", " \t", JD):
+        workflow, prompts = compile_with_mock(
+            stage_replies(bool(jd.strip())),
+            review_resume={"clear_activity": ["activity:1"], "improve_activity": []},
+            evaluation_prompts=evaluator_prompts,
+        )
+        result = workflow.invoke(state_for(jd))
+        evaluations.append(result["resume_evaluation"])
+        assert result["final_output"] == with_ids(JD_QUESTIONS if jd.strip() else QUESTIONS)
+        assert len(prompts) == (5 if jd.strip() else 4)
+    assert evaluations[0] == evaluations[1] == evaluations[2]
+    assert evaluations[0]["status"] == "completed"
+    assert len(evaluator_prompts) == 3
+    assert all(prompt == evaluator_prompts[0][0] for prompt, _ in evaluator_prompts)
+    assert "built Beacon with Python" in evaluator_prompts[0][0]
+    assert "Jules Example" not in evaluator_prompts[0][0]
+    assert JD not in evaluator_prompts[0][0]
+
+
+@pytest.mark.parametrize("reply", [
+    {"clear_activity": ["activity:999"], "improve_activity": []},
+    llm.LLMError("timeout"),
+    llm.LLMError("rate_limit", retry_after="60"),
+    llm.LLMError("provider"),
+    llm.LLMError("truncated"),
+    RuntimeError("Synthetic private diagnostic"),
+])
+def test_optional_evaluation_failure_preserves_http_success(
+    reply, post_resume, compile_with_mock, monkeypatch, caplog,
+):
+    evaluation_prompts = []
+    workflow, _ = compile_with_mock(
+        stage_replies(True), review_resume=reply, evaluation_prompts=evaluation_prompts,
+    )
+    monkeypatch.setattr(app, "workflow", workflow)
+    response = post_resume(JD)
+    assert response.status_code == 200
+    assert "Retry-After" not in response.headers
+    body = response.json()
+    assert AnalysisResult.model_validate(body).success
+    assert body["jd_analysis"] == JD_ANALYSIS
+    assert body["interview_questions"] == with_ids(JD_QUESTIONS)
+    assert body["review_status"] == "reviewed"
+    assert body["resume_evaluation"] == {"status": "unavailable", "overall_score": None}
+    assert "Synthetic private diagnostic" not in caplog.text
+    assert len(evaluation_prompts) == 1
 
 
 @pytest.mark.parametrize(
@@ -754,7 +903,7 @@ def test_live_client_json_failures_keep_required_stage_and_critic_behavior(monke
     monkeypatch.setattr(llm, "load_dotenv", lambda: None)
     monkeypatch.setenv("GROQ_API_KEY", "synthetic-test-key")
     prefix = [json.dumps(item) for item in [PROFILE, SKILL_ANALYSIS, QUESTIONS]] if critic_only else []
-    contents = iter([*prefix, '{"invalid":'])
+    contents = iter([*prefix, '{"invalid":', '{"clear_activity": [], "improve_activity": []}'])
     calls = []
 
     def post(*args, **kwargs):
@@ -773,13 +922,47 @@ def test_live_client_json_failures_keep_required_stage_and_critic_behavior(monke
         result = workflow.invoke(state_for())
         assert result["review_status"] == "fallback"
         assert result["final_output"] == result["questions"] == with_ids(QUESTIONS)
+        assert result["resume_evaluation"]["status"] == "completed"
     else:
         with pytest.raises(AnalysisOutputError, match="Resume parser returned malformed JSON"):
             workflow.invoke(state_for())
-    assert len(calls) == len(prefix) + 1
+    assert len(calls) == len(prefix) + 1 + int(critic_only)
     if critic_only:
         assert calls[2]["json_schema"]["strict"] is True
         assert calls[2]["json_schema"]["schema"] == question_draft_schema(tuple(QUESTIONS))
         assert [calls[index] for index in (0, 1, 3)] == [{"type": "json_object"}] * 3
+        assert calls[4]["json_schema"]["strict"] is True
     else:
         assert calls == [{"type": "json_object"}]
+
+
+def test_mocked_provider_429_at_evaluator_keeps_jd_and_questions(monkeypatch):
+    monkeypatch.setattr(llm, "load_dotenv", lambda: None)
+    monkeypatch.setenv("GROQ_API_KEY", "synthetic-test-key")
+    replies = iter(stage_replies(True))
+    calls = []
+
+    def post(*args, **kwargs):
+        calls.append(kwargs["json"])
+        response = requests.Response()
+        if len(calls) <= 5:
+            response.status_code = 200
+            response._content = json.dumps({
+                "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(next(replies))}}],
+            }).encode()
+        else:
+            response.status_code = 429
+            response.headers["Retry-After"] = "60"
+            response._content = b'{"error": {"message": "Synthetic provider limit"}}'
+        return response
+
+    monkeypatch.setattr(llm.requests, "post", post)
+    monkeypatch.setattr(graph, "call_llm", llm.call_llm)
+    result = graph.build_graph().invoke(state_for(JD))
+
+    assert len(calls) == 6
+    assert calls[-1]["response_format"]["json_schema"]["strict"] is True
+    assert result["resume_evaluation"] == {"status": "unavailable", "overall_score": None}
+    assert result["jd_analysis"] == JD_ANALYSIS
+    assert result["final_output"] == with_ids(JD_QUESTIONS)
+    assert result["review_status"] == "reviewed"

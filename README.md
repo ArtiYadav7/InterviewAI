@@ -15,7 +15,7 @@ InterviewAI turns a PDF or DOCX resume into a personalized interview preparation
 
 Generic interview questions rarely help a candidate practice for their own experience or a specific role. InterviewAI explores how to turn unstructured resumes and job descriptions into traceable questions with evidence references, difficulty levels, and explicit distinctions between stated skills, inferred skills, and gaps.
 
-The project demonstrates a five-agent workflow that separates model extraction and generation from Python-based skill matching, schema validation, question filtering, and review fallback.
+The project demonstrates a six-agent workflow that separates model extraction and generation from Python-based skill matching, resume scoring, schema validation, question filtering, and review fallback.
 
 ## Features
 
@@ -25,11 +25,16 @@ The project demonstrates a five-agent workflow that separates model extraction a
 - Compare candidates against required and preferred JD skills and calculate required-skill coverage in Python.
 - Practice with technical, behavioral, project-based, and role-specific questions. Each displayed question has a category, difficulty, and grounding reference.
 - Review proposed edits while retaining the validated draft if the critic response is unusable.
-- Browse a responsive light or dark dashboard and download a Markdown report from the current session.
+- Inspect resume presentation scores, section evidence, ATS readability guidance, and suggested bullet edits with or without a job description.
+- Browse a responsive light or dark dashboard and download a Markdown report with resume evaluation and interview preparation from the current session.
 
 ## Screenshots
 
-These screenshots use a **fictional candidate and mocked API responses**. The live synthetic browser timings are reported separately under [Verification](#verification).
+The v1 screenshots below use a fictional candidate and mocked API responses.
+
+- [Phase 6C mocked fixture screenshots](screenshots/phase6c/) include the unavailable evaluation state.
+- [Phase 6D live synthetic screenshots](screenshots/phase6d/) show actual Groq responses for fictional resumes, including [the score breakdown](screenshots/phase6d/live-synthetic-score-breakdown.png), [fresher recommendations](screenshots/phase6d/live-synthetic-weak-resume-recommendations.png), and [the mobile dark view](screenshots/phase6d/live-synthetic-mobile-dark-evaluation.png).
+- The final post-patch run has two live synthetic screenshots showing [the fresher evaluation](screenshots/v2-final/live-synthetic-fresher-evaluation.png) and [prioritized recommendations](screenshots/v2-final/live-synthetic-fresher-recommendations.png).
 
 ![Desktop candidate overview with profile, experience, projects, and preparation metrics](screenshots/phase4a/desktop-light-overview.png)
 
@@ -67,19 +72,19 @@ flowchart LR
     User["Candidate"] --> UI["Streamlit upload and session UI"]
     UI -->|Multipart POST| API["FastAPI /analyze"]
     API --> Input["Bounded upload, extraction, and contact redaction"]
-    Input -->|Resume text and optional JD| Flow["LangGraph five-agent workflow"]
+    Input -->|Resume text and optional JD| Flow["LangGraph six-agent workflow"]
     Flow --> Client["Groq client and process-local pacing"]
     Client -->|Chat completions| Model["Groq · GPT-OSS 120B by default"]
     Model -->|JSON Object Mode or strict JSON Schema| Client
     Client -->|Decoded stage output| Flow
     Flow --> Response["FastAPI response validation"]
-    Response -->|Structured JSON| Dashboard["Streamlit results dashboard"]
+    Response -->|Structured JSON| Dashboard["Five-tab Streamlit dashboard"]
     Dashboard --> Report["Markdown report download"]
 ```
 
-The Streamlit frontend submits a single multipart request. The backend validates and extracts the document before invoking LangGraph. The dashboard and export use the response already in Streamlit session memory.
+The Streamlit frontend submits a single multipart request. The backend validates and extracts the document before invoking LangGraph. Overview, Resume Evaluation, Skill Analysis, JD Match, and Interview Questions all use the response already in Streamlit session memory. Expanding evidence and downloading the Markdown report reuse that response.
 
-### Five-agent workflow
+### Six-agent workflow
 
 ```mermaid
 flowchart TD
@@ -96,6 +101,7 @@ flowchart TD
     Apply["Apply accepted edits"]
     FinalCheck{"Edited set passes validation?"}
     Keep["Retain validated drafts<br/>reviewed for a valid empty edit list<br/>fallback for failed or unusable review"]
+    Evaluate["6. Resume Evaluator · deterministic scoring and optional clarity review"]
     API["Validate final state and return API response"]
 
     Input --> Parser
@@ -111,9 +117,10 @@ flowchart TD
     Review -->|Yes| Apply
     Review -->|No| Keep
     Apply --> FinalCheck
-    FinalCheck -->|Yes, reviewed or partial| API
+    FinalCheck -->|Yes, reviewed or partial| Evaluate
     FinalCheck -->|No| Keep
-    Keep -->|"final_output and review_status"| API
+    Keep -->|"final_output and review_status"| Evaluate
+    Evaluate -->|"completed or unavailable resume_evaluation"| API
 ```
 
 | Agent | Responsibility and state handoff |
@@ -123,8 +130,9 @@ flowchart TD
 | JD Analyzer | Runs when `job_description` is non-empty. Validates the extracted title and skills, reconciles simple labeled requirement lists, and writes `jd_analysis`. |
 | Interview Generator | Uses the enhanced profile and available JD facts. Pydantic and grounding checks validate and filter drafts before they become `questions`. |
 | Critic | Proposes small wording edits by question ID. Validation preserves categories, difficulty, and grounding metadata. The node writes `final_output` and `review_status`. |
+| Resume Evaluator | Reuses the redacted `resume_text` and original validated `profile` on either route. Calculates presentation scores in Python and optionally asks Groq to review selected excerpts for clarity. Writes `resume_evaluation`. |
 
-The provider schema constrains the shape of the JD and generator outputs. The backend separately checks source evidence, workflow invariants, and whether applicable question categories have usable entries.
+The provider schema constrains the shape of the JD, generator, and resume clarity outputs. The backend separately checks source evidence, workflow invariants, and whether applicable question categories have usable entries.
 
 ## Technology stack
 
@@ -300,7 +308,8 @@ This example illustrates the response shape. Generated text and question counts 
       {"id": "jd_specific-1", "text": "How would you package the FastAPI service in Docker?", "category": "jd_specific", "difficulty": "intermediate", "grounding_reference": "jd:required:2"}
     ]
   },
-  "review_status": "fallback"
+  "review_status": "fallback",
+  "resume_evaluation": {"status": "unavailable", "overall_score": null}
 }
 ```
 
@@ -309,6 +318,7 @@ This example illustrates the response shape. Generated text and question counts 
 - `jd_analysis` contains the role, requirements, and skill evidence, or `null` when no JD was supplied. Coverage divides confirmed required skills by identifiable required skills. It is `null` when the denominator is empty. **Required-skill coverage is not an ATS score, a hiring probability, or a candidate suitability score.**
 - `interview_questions` groups accepted questions by category. A question includes an ID, text, category, difficulty (`beginner`, `intermediate`, or `advanced`), and a grounding reference such as `project:1` or `jd:required:2`. A project-free resume can have an empty project category.
 - `review_status` is `reviewed` when automated review completed, `partial` when only some suggested edits were accepted, or `fallback` when the validated original questions were retained after an unusable or failed review.
+- A completed `resume_evaluation` includes the score and interpretation, six section scores with evidence, strengths, weaknesses, missing information, ATS readability, prioritized recommendations, grounded bullet edits, and limitations. The dashboard uses the raw ATS estimate out of 20. If evaluation fails, the API returns `{"status":"unavailable","overall_score":null}` for that field and preserves interview results. [Scoring rules, calibration audit, and response example](docs/resume-evaluation.md)
 
 | Status | Meaning |
 |---|---|
@@ -331,9 +341,23 @@ python -m pytest -q -o faulthandler_timeout=20
 python -m pip check
 ```
 
-**159 tests passed** on Python 3.10.11. The suite uses synthetic inputs and mocks provider completions. It covers LangGraph state handoffs, conditional JD routing, structured output, resume extraction, skill evidence, JD matching, question filtering, critic fallback, provider errors, pacing, upload safeguards, frontend session state, and report generation.
+**243 tests passed** on Python 3.10.11. The suite uses synthetic inputs and mocks provider completions and frontend API responses. It covers LangGraph state handoffs, conditional JD routing, structured output, resume extraction, skill evidence, JD matching, question premise filtering, critic fallback, provider errors, pacing, upload safeguards, frontend session state, report generation, and resume evaluation calibration, presentation, and fallback.
 
-### Observed live browser tests
+### Phase 6D live browser verification
+
+These observations predate the Phase 6E semantic grounding patch. The final post-patch run is reported separately below.
+
+Three consecutive Chrome workflows used the configured GPT-OSS 120B model and one backend process. All returned HTTP 200 and completed evaluation. The same technical resume scored **100/100** with and without the JD. A fresher resume with limited evidence scored **35/100**. The JD returned **50% required-skill coverage**. The run used **16 completion calls** and **26,138 reported tokens**. Browser times were **6.597 s**, **59.504 s**, and **80.286 s**. The longer runs included observable pacing waits across analyses.
+
+Manual review identified unsupported premises in several structurally valid questions, particularly for the fresher fixture. It also found that the qualitative evaluator sometimes treated a project title as a bullet to improve. [Detailed measurements and findings](docs/resume-evaluation.md#live-verification)
+
+### Final v2 live verification
+
+One post-patch browser submission reused the Phase 6D fresher DOCX without a job description. It returned **HTTP 200**, completed evaluation at **35/100** with **16/20** ATS readability, and produced **10 validated questions**. The run used **5 Groq completions** and **6,954 reported tokens**. Browser response time was **7.153 s** with no pacing wait. Opening the results tabs and downloading the Markdown report used the existing session result.
+
+The Python and collaboration assumptions observed in Phase 6D did not recur. One behavioral question still presupposed an undocumented rapidly learned technology, which illustrates a gap in the heuristic checks. Bullet improvements omitted the standalone project title, and the overlapping project advice was consolidated. [Post-patch measurements and semantic review](docs/resume-evaluation.md#final-v2-live-verification)
+
+### Observed v1 live browser tests
 
 Both tests used the fictional Alex Morgan resume and GPT-OSS 120B. The JD case reported **50% required-skill coverage**, matching the expected three confirmed skills out of six.
 
@@ -356,14 +380,15 @@ Chrome checks covered desktop and mobile layouts plus light and dark themes. The
 ## Privacy and security
 
 - The API bounds multipart streaming and file reads, checks extensions and document readability, and rejects corrupt, locked, or unsupported documents. The app parses accepted files in memory without using user filenames as local paths. FastAPI may temporarily spool multipart uploads, and request resources are closed.
-- Common email addresses and phone numbers are redacted from extracted resume text and the JD before inference. **The resulting resume text and JD are processed by Groq.** Remove sensitive details before submitting.
+- Common email addresses and phone numbers are redacted from extracted resume text and the JD before inference. **The resulting resume text and JD are processed by Groq.** Resume evaluation can send a capped sample of resume excerpts for clarity review. Remove sensitive details before submitting.
 - The API key lives in the backend environment or ignored `.env`. The tracked template contains placeholders. Provider diagnostics use sanitized messages and metadata instead of completion bodies.
 - Prompts treat resume and JD content as untrusted data. JSON response modes, Pydantic validation, evidence checks, and critic fallback reduce malformed and unsupported outputs.
 - Groq requests have 5-second connection and 45-second read timeouts. The frontend allows up to 480 seconds for a paced backend response. The application does not automatically retry a complete analysis.
 
 ## Known limitations
 
-- A question can refer to a real skill or project and still contain an unsupported premise or overlap with another question. Structural grounding does not establish semantic correctness.
+- Recognized past-experience questions must match concrete evidence in the relevant activity description and the extracted resume. Listed, inferred, and JD-required skills alone are insufficient. The lexical check can miss unusual premises or filter defensible paraphrases. A question can still overlap with another question.
+- The clarity review samples contribution statements. Deterministic wording edits preserve source facts, and vague duties can retain their original wording with a separate question for the candidate. The recommendation filter combines overlapping contribution and implementation advice when both cite the same excerpt.
 - Clearly labeled JD lists can be checked deterministically. Complex, unstructured requirements can be incomplete or ambiguous.
 - Strict validation can reduce question counts. Critic fallback may return the original validated draft without applying any edits.
 - Scanned resumes need a text-based PDF or DOCX. Contact redaction is pattern-based and can miss some formats.
