@@ -3,7 +3,18 @@ from html import escape
 import streamlit as st
 
 from analysis_schema import EnhancedProfile, InterviewQuestion, JDAnalysis
-from frontend_results import COVERAGE_NOTE
+from frontend_results import (
+    ATS_NOTE,
+    COVERAGE_NOTE,
+    EVALUATION_SECTIONS,
+    EVALUATION_UNAVAILABLE,
+    NO_EVIDENCE,
+    RESUME_SCORE_NOTE,
+    criterion_label,
+    evaluation_findings,
+    ordered_recommendations,
+)
+from resume_evaluation import Recommendation, ResumeEvaluation, UnavailableEvaluation
 
 
 def feature_highlights():
@@ -36,7 +47,8 @@ def sidebar(has_results: bool):
             "2. Separate explicit and inferred skills.\n"
             "3. Compare skills with your job description, if supplied.\n"
             "4. Generate interview questions.\n"
-            "5. Review the questions and retain validated drafts if needed."
+            "5. Review the questions and retain validated drafts if needed.\n"
+            "6. Evaluate how the resume presents its evidence."
         )
         st.markdown("#### Technology")
         st.html(tags(["Streamlit", "FastAPI", "LangGraph", "Groq"]))
@@ -73,6 +85,138 @@ def overview(profile: EnhancedProfile):
         f'<p>{escape(profile.professional_summary or "No professional summary was available.")}</p></section>'
         f'<div class="iai-grid">{"".join(cards)}</div>'
     )
+
+
+def evidence_list(excerpts: list[str]) -> str:
+    if not excerpts:
+        return f'<p class="iai-muted">{NO_EVIDENCE}</p>'
+    items = "".join(f"<li>{escape(excerpt)}</li>" for excerpt in excerpts)
+    return f'<ul class="iai-excerpts" aria-label="Supporting evidence">{items}</ul>'
+
+
+def score_indicator(label: str, points: int, maximum: int) -> str:
+    return (
+        f'<span class="iai-coverage iai-score"><span>{escape(label)}</span>'
+        f'<strong>{points}/{maximum}</strong>'
+        f'<progress aria-label="{escape(label)}" value="{points}" max="{maximum}">'
+        f'{points}/{maximum}</progress></span>'
+    )
+
+
+def evaluation_scores(evaluation: ResumeEvaluation):
+    st.html(
+        '<section class="iai-card iai-evaluation-summary">'
+        f'{score_indicator("Overall resume quality", evaluation.overall_score, 100)}'
+        f'<p><strong>{escape(evaluation.score_interpretation)}</strong></p>'
+        f'<p class="iai-muted">{RESUME_SCORE_NOTE}</p></section>'
+    )
+    st.subheader("Section scores", anchor="resume-section-scores")
+    st.caption("Open a score to inspect the checks and supporting evidence.")
+    rows = []
+    for key, label in EVALUATION_SECTIONS.items():
+        section = evaluation.section_scores[key]
+        checks = "".join(
+            f'<li><strong>{check.points}/{check.max_points}</strong> · {escape(check.criterion)}'
+            f'{evidence_list(check.evidence)}</li>'
+            for check in section.checks.values()
+        )
+        rows.append(
+            '<details class="iai-card iai-score-detail">'
+            f'<summary>{score_indicator(label, section.score, section.max_points)}</summary>'
+            f'<ul class="iai-entries" role="list">{checks}</ul></details>'
+        )
+    st.html(f'<div class="iai-stack">{"".join(rows)}</div>')
+
+
+def recommendation_cards(items: list[Recommendation], empty: str) -> str:
+    if not items:
+        return f'<p class="iai-muted">{escape(empty)}</p>'
+    cards = []
+    for item in ordered_recommendations(items):
+        tone = {"high": "amber", "medium": "blue", "low": "neutral"}[item.priority]
+        cards.append(
+            f'<article class="iai-card iai-recommendation"><h4>{escape(item.title)}</h4>'
+            f'<p class="iai-recommendation-meta"><span class="iai-tag iai-{tone}">'
+            f'{item.priority.title()} priority</span> {escape(item.section)} · '
+            f'{escape(criterion_label(item.criterion))}</p>'
+            f'<p>{escape(item.issue)}</p><p><strong>Action</strong> · {escape(item.action)}</p>'
+            f'{evidence_list(item.evidence)}</article>'
+        )
+    return f'<div class="iai-stack">{"".join(cards)}</div>'
+
+
+def resume_evaluation(evaluation: ResumeEvaluation | UnavailableEvaluation | None):
+    with st.container(key="iai-evaluation"):
+        st.subheader("Resume evaluation", anchor="resume-evaluation")
+        if not isinstance(evaluation, ResumeEvaluation):
+            st.info(EVALUATION_UNAVAILABLE)
+            return
+        evaluation_scores(evaluation)
+
+        for title, items, empty in evaluation_findings(evaluation):
+            st.subheader(title)
+            findings = "".join(
+                f'<li><strong>{escape(item.message)}</strong>'
+                + (f'<p>{escape(item.suggestion)}</p>' if item.suggestion else "")
+                + (evidence_list(item.evidence) if item.evidence else "")
+                + "</li>" for item in items
+            )
+            st.html(f'<div class="iai-card"><ul class="iai-entries" role="list">{findings}</ul></div>' if items
+                    else f'<p class="iai-muted">{escape(empty)}</p>')
+
+        st.subheader("Prioritized improvement recommendations", anchor="resume-recommendations")
+        st.html(recommendation_cards(evaluation.recommendations, "No improvement recommendations were listed."))
+
+        st.subheader("ATS readability assessment", anchor="resume-ats")
+        ats = evaluation.ats_readability
+        st.html(
+            '<section class="iai-card iai-evaluation-summary">'
+            f'{score_indicator("ATS readability estimate", ats.score, ats.max_points)}'
+            f'<p class="iai-muted">{ATS_NOTE}</p></section>'
+        )
+        st.markdown("#### Detected parsing issues")
+        if ats.detected_issues:
+            st.html(recommendation_cards(ats.detected_issues, "No parsing issues were reported."))
+        elif ats.potential_parsing_issues:
+            st.html(evidence_list(ats.potential_parsing_issues))
+        else:
+            st.caption("No parsing issues were reported.")
+        st.markdown("#### General ATS best practices")
+        practices = "".join(f"<li>{escape(practice)}</li>" for practice in ats.best_practices)
+        if practices:
+            st.html(f'<ul class="iai-ats-practices">{practices}</ul>')
+        else:
+            st.caption("No general guidance was listed.")
+        st.caption("Assessment limits are explained below.")
+
+        st.subheader("Suggested resume bullet improvements", anchor="resume-bullets")
+        if evaluation.bullet_improvements:
+            st.caption("Review suggested wording against your resume before using it. Your uploaded file is unchanged.")
+        else:
+            st.caption("No bullet improvements were listed.")
+        for item in evaluation.bullet_improvements:
+            with st.container(border=True):
+                st.html(f'<p class="iai-evaluation-text"><strong>Issue</strong> · {escape(item.issue)}</p>')
+                original, suggested = st.columns(2)
+                with original:
+                    st.markdown("#### Original excerpt")
+                    st.html(f'<p class="iai-evaluation-text">{escape(item.original_excerpt)}</p>')
+                with suggested:
+                    st.markdown("#### Suggested wording")
+                    st.code(item.improved_wording, language=None, wrap_lines=True)
+                st.html(f'<p class="iai-evaluation-text"><strong>Why</strong> · {escape(item.explanation)}</p>')
+                if item.candidate_question:
+                    st.html(
+                        '<p class="iai-evaluation-text"><strong>Question for you</strong> · '
+                        f'{escape(item.candidate_question)}</p>'
+                    )
+
+        with st.expander("Evaluation limitations"):
+            limitations = "".join(f"<li>{escape(item)}</li>" for item in evaluation.limitations)
+            if limitations:
+                st.html(f'<ul class="iai-ats-practices">{limitations}</ul>')
+            else:
+                st.caption("No additional evaluation limitations were listed.")
 
 
 def skills(profile: EnhancedProfile):

@@ -11,6 +11,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from analysis_schema import AnalysisOutputError, EnhancedProfile, JDAnalysis, validate_output, validate_questions
 from graph import build_graph, require_object
 from llm import LLMError
+from resume_evaluation import ResumeEvaluation, UnavailableEvaluation
 from resume_parser import DocumentError, document_extension, extract_text
 from state import ResumeState
 
@@ -129,11 +130,14 @@ def analyze(file: UploadFile = File(...), job_description: str = Form("")):
             "questions": {},
             "final_output": {},
             "review_status": None,
+            "resume_evaluation": None,
         }
         result = require_object(workflow.invoke(initial_state), "Analysis workflow")
         profile = validate_output(EnhancedProfile, result.get("enhanced_profile"), "Candidate profile")
         jd_analysis = validate_output(JDAnalysis, result.get("jd_analysis"), "JD analysis") if jd else None
-        questions = validate_questions(result.get("final_output"), profile, jd_analysis, "Interview questions")
+        questions = validate_questions(
+            result.get("final_output"), profile, jd_analysis, "Interview questions", resume_text=text,
+        )
         status = result.get("review_status")
         if status not in ("reviewed", "partial", "fallback"):
             raise AnalysisOutputError("Analysis workflow did not return a valid review status.")
@@ -149,10 +153,16 @@ def analyze(file: UploadFile = File(...), job_description: str = Form("")):
     except Exception:
         raise HTTPException(500, "An unexpected error prevented analysis. Please try again.") from None
 
+    try:
+        evaluation = validate_output(ResumeEvaluation, result.get("resume_evaluation"), "Resume evaluation")
+    except AnalysisOutputError:
+        evaluation = UnavailableEvaluation()
+
     return {
         "success": True,
         "candidate_profile": profile.model_dump(),
         "jd_analysis": jd_analysis.model_dump() if jd_analysis else None,
         "interview_questions": questions,
         "review_status": status,
+        "resume_evaluation": evaluation.model_dump(),
     }

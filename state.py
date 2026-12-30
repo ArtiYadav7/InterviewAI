@@ -12,3 +12,4 @@ class ResumeState(TypedDict):
     questions: dict[str, list[dict[str, str]]]
     final_output: dict[str, list[dict[str, str]]]
     review_status: ReviewStatus | None
+    resume_evaluation: dict[str, Any] | None

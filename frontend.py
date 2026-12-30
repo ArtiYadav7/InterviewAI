@@ -13,7 +13,7 @@ from frontend_results import (
     preparation_report,
     question_groups,
 )
-from frontend_ui import feature_highlights, interview_questions, jd_match, overview, sidebar, skills
+from frontend_ui import feature_highlights, interview_questions, jd_match, overview, resume_evaluation, sidebar, skills
 from llm import retry_after_header
 
 
@@ -142,11 +142,13 @@ def show_results(result: AnalysisResult):
             for column, (label, value) in zip(st.columns(len(summary)), summary.items()):
                 column.metric(label, value, border=True)
 
-        overview_tab, skills_tab, jd_tab, questions_tab = st.tabs(
-            ["Overview", "Skill Analysis", "JD Match", "Interview Questions"],
+        overview_tab, evaluation_tab, skills_tab, jd_tab, questions_tab = st.tabs(
+            ["Overview", "Resume Evaluation", "Skill Analysis", "JD Match", "Interview Questions"],
         )
         with overview_tab:
             overview(result.candidate_profile)
+        with evaluation_tab:
+            resume_evaluation(result.resume_evaluation)
         with skills_tab:
             skills(result.candidate_profile)
         with jd_tab:

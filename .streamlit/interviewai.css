@@ -128,7 +128,7 @@
 
 .st-key-iai-metrics [data-testid="stHorizontalBlock"] {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 9.75rem), 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 8.75rem), 1fr));
   gap: 0.75rem;
 }
 
@@ -149,6 +149,10 @@
 .st-key-iai-results [role="tablist"] { gap: clamp(0.2rem, 1vw, 0.75rem); }
 .st-key-iai-results [role="tab"] { font-weight: 630; padding-inline: 0.22rem; }
 .st-key-iai-results [role="tab"][aria-selected="true"] { color: var(--iai-link); }
+.st-key-iai-results [role="tab"]:focus-visible {
+  outline: 2px solid var(--iai-link);
+  outline-offset: -2px;
+}
 .st-key-iai-results [data-testid="stExpander"] { background: var(--iai-surface); border-radius: 0.8rem; }
 
 .stApp :is(ul.iai-entries, ol.iai-questions, ul.iai-tags) {
@@ -202,6 +206,42 @@
 .iai-coverage progress::-webkit-progress-bar { background: var(--iai-tint); border-radius: 1rem; }
 .iai-coverage progress::-webkit-progress-value { background: var(--iai-accent); border-radius: 1rem; }
 .iai-coverage progress::-moz-progress-bar { background: var(--iai-accent); border-radius: 1rem; }
+.iai-stack { display: grid; gap: 0.55rem; }
+.iai-evaluation-summary .iai-score { margin-top: 0; }
+.iai-score {
+  --iai-accent: light-dark(#225db0, #75aaff);
+  margin: 0;
+}
+.iai-score strong { font-size: 1.2rem; }
+.iai-evaluation-summary .iai-score strong { font-size: 1.65rem; }
+.iai-evaluation-summary .iai-score { margin-bottom: 0.65rem; }
+.iai-score-detail { padding-block: 0.7rem; }
+.iai-score-detail > summary {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  column-gap: 0.6rem;
+  cursor: pointer;
+}
+.iai-score-detail > summary::before { content: "+" / ""; color: var(--iai-link); font-weight: 700; }
+.iai-score-detail[open] > summary::before { content: "−" / ""; }
+.iai-score-detail[open] > summary { margin-bottom: 0.45rem; }
+.iai-recommendation h4 {
+  font-size: 1rem;
+  margin: 0 0 0.45rem;
+  padding: 0;
+}
+.iai-recommendation-meta { color: var(--iai-muted); font-size: 0.87rem; }
+.iai-recommendation-meta .iai-tag { margin-inline-end: 0.3rem; }
+.iai-excerpts, .iai-ats-practices {
+  margin: 0.3rem 0 0;
+  padding-inline-start: 1.25rem;
+  color: var(--iai-muted);
+  overflow-wrap: anywhere;
+}
+.iai-excerpts li + li, .iai-ats-practices li + li { margin-top: 0.23rem; }
+.iai-evaluation-text { margin-bottom: 0; overflow-wrap: anywhere; }
+.st-key-iai-evaluation [data-testid="stCode"] code { overflow-wrap: anywhere; }
 .iai-question {
   display: grid;
   grid-template-columns: 2rem minmax(0, 1fr);
@@ -263,4 +303,9 @@
   }
   .st-key-iai-results [role="tablist"] { gap: 0.28rem; }
   .st-key-iai-results [role="tab"] { font-size: 0.81rem; }
+  .st-key-iai-evaluation [data-testid="stHorizontalBlock"] {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .st-key-iai-evaluation [data-testid="stColumn"] { min-width: 0; width: auto; }
 }

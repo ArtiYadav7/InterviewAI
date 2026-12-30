@@ -8,7 +8,9 @@ from streamlit.testing.v1 import AppTest
 
 import frontend
 import frontend_ui
+from analysis_schema import CandidateProfile
 from frontend_results import AnalysisResult, REVIEW_LABELS, jd_markdown, metrics, preparation_report
+from resume_evaluation import evaluate_resume
 
 
 QUESTION = {
@@ -43,6 +45,29 @@ RESULT = {
     },
     "review_status": "fallback",
 }
+
+EVALUATION_RESUME = """Alex Example
+Skills: Python, SQL
+Education: Diploma in Community Data, Example College
+Projects:
+Successfully created a transit dashboard using Python and grouped SQL queries to summarize daily ridership.
+I prepared a short guide for the reporting team.
+Created a summary report for the weekly review.
+Created a summary report for the weekly review.
+"""
+
+
+def evaluation_payload(*, with_jd=True):
+    payload = deepcopy(RESULT)
+    if not with_jd:
+        payload["jd_analysis"] = None
+        del payload["interview_questions"]["jd_specific"]
+    payload["resume_evaluation"] = evaluate_resume(
+        EVALUATION_RESUME,
+        CandidateProfile(name="Alex Example", technical_skills=["Python", "SQL"]),
+        lambda *args, **kwargs: {"clear_activity": ["activity:1"], "improve_activity": ["activity:2"]},
+    ).model_dump()
+    return payload
 
 
 @pytest.fixture(autouse=True)
@@ -211,7 +236,9 @@ def test_apptest_renders_results_and_clears_stale_input_without_extra_requests(m
     assert not calls
     app.button[0].click().run()
     assert not app.exception
-    assert [tab.label for tab in app.tabs] == ["Overview", "Skill Analysis", "JD Match", "Interview Questions"]
+    assert [tab.label for tab in app.tabs] == [
+        "Overview", "Resume Evaluation", "Skill Analysis", "JD Match", "Interview Questions",
+    ]
     assert {metric.label: metric.value for metric in app.metric}["Validated questions"] == "2"
     assert REVIEW_LABELS["fallback"] in [caption.value for caption in app.caption]
     assert len(app.download_button) == 1
@@ -246,3 +273,124 @@ def test_apptest_renders_review_status_without_jd(monkeypatch, status):
     assert REVIEW_LABELS[status] in [caption.value for caption in app.caption]
     assert "Required-skill coverage" not in [metric.label for metric in app.metric]
     assert not any("JD-specific" in item.label for item in app.expander)
+
+
+@pytest.mark.parametrize("with_jd", [False, True])
+def test_completed_evaluation_renders_and_uses_current_session(monkeypatch, with_jd):
+    payload = evaluation_payload(with_jd=with_jd)
+    evaluation = payload["resume_evaluation"]
+    calls = []
+
+    def post(*args, **kwargs):
+        calls.append(kwargs)
+        return fake_response(payload)
+
+    monkeypatch.setattr(frontend.requests, "post", post)
+    app = AppTest.from_file(frontend.__file__, default_timeout=10).run()
+    app.file_uploader[0].upload("synthetic.pdf", b"synthetic resume").run()
+    if with_jd:
+        app.text_area[0].set_value("Fictional role").run()
+    app.button[0].click().run()
+    assert not app.exception
+    evaluation_tab = app.tabs[1]
+    assert evaluation_tab.label == "Resume Evaluation"
+    summary = {item.label: item.value for item in app.metric}
+    assert summary["Resume quality"] == f'{evaluation["overall_score"]}/100'
+    assert summary["ATS readability estimate"] == f'{evaluation["ats_readability"]["score"]}/20'
+    assert ("Required-skill coverage" in summary) == with_jd
+    html = "\n".join(item.proto.body for item in evaluation_tab.get("html"))
+    assert evaluation["score_interpretation"] in html
+    assert html.count("<details ") == 6
+    for key, label in frontend_ui.EVALUATION_SECTIONS.items():
+        section = evaluation["section_scores"][key]
+        assert f'aria-label="{label}" value="{section["score"]}" max="{section["max_points"]}"' in html
+    assert "I prepared a short guide" in html
+    assert any("Prepared a short guide" in item.value for item in evaluation_tab.code)
+
+    app.download_button[0].click().run()
+    app.run()  # A regular widget rerun also reuses the cached result.
+    assert len(calls) == 1
+    app.file_uploader[0].upload("synthetic.pdf", b"different resume").run()
+    assert not app.tabs
+    assert "analysis_result" not in app.session_state
+    assert len(calls) == 1
+    app.button[0].click().run()
+    next(button for button in app.button if button.label == "Clear results").click().run()
+    assert not app.tabs
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("state", ["legacy", "unavailable", "malformed"])
+def test_optional_evaluation_failure_keeps_questions_and_avoids_fake_score(monkeypatch, state):
+    payload = deepcopy(RESULT)
+    if state == "unavailable":
+        payload["resume_evaluation"] = {"status": "unavailable", "overall_score": None}
+    elif state == "malformed":
+        payload["resume_evaluation"] = {"status": "completed", "overall_score": 100}
+    monkeypatch.setattr(frontend.requests, "post", lambda *args, **kwargs: fake_response(payload))
+    app = AppTest.from_file(frontend.__file__, default_timeout=10).run()
+    app.file_uploader[0].upload("synthetic.pdf", b"fixture").run()
+    app.button[0].click().run()
+    assert not app.exception
+    assert "unavailable" in app.tabs[1].info[0].value
+    assert all(metric.label != "Resume quality" for metric in app.metric)
+    assert "unavailable" in preparation_report(AnalysisResult.model_validate(payload))
+    assert QUESTION["text"] in preparation_report(AnalysisResult.model_validate(payload))
+
+
+def test_report_contains_evaluation_sections_and_orders_recommendations():
+    payload = evaluation_payload()
+    evaluation = payload["resume_evaluation"]
+    high = {**evaluation["recommendations"][0], "title": "Check evidence first", "priority": "high"}
+    low = {**evaluation["recommendations"][0], "title": "Review wording later", "priority": "low"}
+    evaluation["recommendations"] = [low, high]
+    report = preparation_report(AnalysisResult.model_validate(payload))
+    assert report.index("Check evidence first") < report.index("Review wording later")
+    for text in (
+        "Candidate overview", "Skill analysis", "JD match", "Interview questions",
+        "Resume evaluation", "Section scores", "Strengths", "Weaknesses", "Missing or incomplete information",
+        "ATS readability assessment", "Detected parsing issues", "General ATS best practices",
+        "Supporting evidence", "Suggested resume bullet improvements", "Evaluation limitations",
+        "I prepared a short guide", "Prepared a short guide", "Question for you", "50% required-skill coverage",
+        *frontend_ui.EVALUATION_SECTIONS.values(),
+    ):
+        assert text in report
+
+
+def test_empty_evaluation_lists_and_missing_optional_fields(monkeypatch):
+    payload = evaluation_payload()
+    evaluation = payload["resume_evaluation"]
+    evaluation["recommendations"] = []
+    evaluation["bullet_improvements"] = []
+    for finding in evaluation["strengths"]:
+        finding.pop("suggestion", None)
+    result = AnalysisResult.model_validate(payload)
+    report = preparation_report(result)
+    assert "No improvement recommendations were listed" in report
+    assert "No bullet improvements were listed" in report
+    rendered = []
+    monkeypatch.setattr(frontend_ui.st, "html", rendered.append)
+    frontend_ui.resume_evaluation(result.resume_evaluation)
+    assert any("No improvement recommendations were listed" in html for html in rendered)
+
+
+def test_evaluation_renders_escaped_text_and_uses_literal_code_for_copy(monkeypatch):
+    payload = evaluation_payload()
+    evaluation = payload["resume_evaluation"]
+    unsafe = '<svg onload="alert(1)"><script>alert(1)</script>'
+    evaluation["recommendations"][0].update(title=unsafe, issue=unsafe, action=unsafe, evidence=[unsafe])
+    edited = evaluation["bullet_improvements"][0]
+    edited["original_excerpt"] = f"I {unsafe}"
+    edited["improved_wording"] = unsafe
+    edited.pop("candidate_question", None)
+    result = AnalysisResult.model_validate(payload)
+    assert isinstance(result.resume_evaluation, frontend_ui.ResumeEvaluation)
+    rendered, code = [], []
+    monkeypatch.setattr(frontend_ui.st, "html", rendered.append)
+    monkeypatch.setattr(frontend_ui.st, "code", lambda text, **kwargs: code.append((text, kwargs)))
+    frontend_ui.resume_evaluation(result.resume_evaluation)
+    assert "&lt;svg" in "".join(rendered)
+    assert unsafe not in "".join(rendered)
+    assert any(text == unsafe and options["wrap_lines"] for text, options in code)
+    report = preparation_report(result)
+    assert unsafe not in report and r"\<svg" in report

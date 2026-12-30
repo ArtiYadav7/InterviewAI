@@ -313,9 +313,28 @@ def question_draft_schema(categories: tuple[str, ...]) -> dict:
 
 PAST_EXPERIENCE_CUE = re.compile(
     r"\byour (?:\w+ ){0,3}(?:experience|expertise|familiarity|prior|past|previous|use|work|implementation|deployment)\b"
-    r"|\byou (?:have )?(?:used|worked|deployed|implemented|built|managed|stored|configured|secured|handled)\b",
+    r"|\b(?:did|have|had|were|was) you\b"
+    r"|\b(?:what|which)\s+(?:was|were)\s+your\b"
+    r"|\byou(?:['’]ve| have| had)\s+(?=(?:(?:already|ever)\s+)?(?:\w+(?:ed|en)|built|led|run|done|made)\b)"
+    r"|\byou (?:used|worked|deployed|implemented|built|managed|stored|configured|secured|handled|"
+    r"collaborated|prioriti[sz]ed|resolved|led|learned|wrote|developed|tested|faced|encountered)\b",
     re.IGNORECASE,
 )
+PAST_ACTION = re.compile(
+    r"\b(?:did you|have you(?: ever)?|you(?:['’]ve| have))\s+([^?]+)$", re.I,
+)
+UNCERTAIN_EVIDENCE = re.compile(
+    r"\b(?:not|never|without|would|could|might|plan(?:ned|ning)?|intend(?:ed)?|aim(?:ed)?|propos(?:e|ed))\b", re.I,
+)
+PREMISE_STOP = set(
+    "a an the on of and in for with by from to during at your you are did have what how "
+    "when where which why example can could describe explain tell about me ever".split()
+)
+IRREGULAR_ACTIONS = {
+    "built": "build", "wrote": "write", "written": "write", "chose": "choose", "chosen": "choose",
+    "led": "lead", "made": "make", "took": "take", "taken": "take", "using": "use", "used": "use",
+    "applied": "apply", "applying": "apply",
+}
 QUESTION_CLAUSE = re.compile(
     r"(?:^|,\s+)(?:(?:how|why|when|where|who)\s+|"
     r"(?:what|which)(?!\s+(?:you|we|they|he|she|it)\b)(?:\s+[\w'-]+){0,6}\s+)?"
@@ -391,8 +410,57 @@ def validate_question_text(text: str, reference: str, fact: str, project_name: s
         raise AnalysisOutputError(f"{stage} returned a question that assumes an unsupported feature or technology.")
 
 
+def premise_words(text: str) -> set[str]:
+    """Compare literal content with limited inflection handling, without inferring synonyms."""
+    words = set()
+    for token in re.findall(r"[\w+#]+", text.casefold()):
+        if token in PREMISE_STOP:
+            continue
+        token = IRREGULAR_ACTIONS.get(token, token)
+        if token.isalpha() and len(token) > 4:
+            token = re.sub(r"ies$", "y", token)
+            token = re.sub(r"(?:ed|ing|(?<!s)s)$", "", token).removesuffix("e")
+        words.add(token)
+    return words
+
+
+def contains_past_premise_evidence(premise: set[str], text: str, skill: str | None) -> bool:
+    return any(
+        not UNCERTAIN_EVIDENCE.search(clause)
+        and (skill is None or mentions_skill(clause, skill))
+        and premise <= premise_words(clause)
+        for clause in re.split(r"[.!?;]\s+|\n+", text)
+    )
+
+
+def validate_experience_premise(
+    text: str, reference: str, fact: str, descriptions: dict[str, str],
+    resume_text: str, project_name: str | None, stage: str,
+) -> None:
+    sentence = final_clause(text)
+    if not PAST_EXPERIENCE_CUE.search(sentence):
+        return
+    action = PAST_ACTION.search(sentence)
+    # Complex premises are left for the generator to phrase as neutral hypotheticals.
+    if action and not PAST_EXPERIENCE_CUE.search(sentence[:action.start()]):
+        phrase = action[1]
+        if project_name:
+            phrase = re.sub(rf"(?<!\w){re.escape(project_name)}(?!\w)", "", phrase, flags=re.I)
+        premise = premise_words(phrase)
+        is_skill = reference.startswith(("skill:", "jd:"))
+        sources = descriptions.values() if is_skill else [descriptions.get(reference, "")]
+        skill = fact if is_skill else None
+        if len(premise) >= 2 and not PAST_EXPERIENCE_CUE.search(phrase) and (
+            any(contains_past_premise_evidence(premise, source, skill) for source in sources)
+            and contains_past_premise_evidence(premise, resume_text, skill)
+        ):
+            return
+    raise AnalysisOutputError(f"{stage} returned a question that assumes an unsupported past experience.")
+
+
 def validate_questions(
-    value: object, profile: EnhancedProfile, jd: JDAnalysis | None, stage: str, *, drafts: bool = False
+    value: object, profile: EnhancedProfile, jd: JDAnalysis | None, stage: str, *,
+    resume_text: str, drafts: bool = False,
 ) -> dict[str, list[dict]]:
     categories = set(QUESTION_TARGETS)
     if jd is None:
@@ -401,6 +469,10 @@ def validate_questions(
         raise AnalysisOutputError(f"{stage} returned unexpected or missing question categories.")
 
     facts = grounding_facts(profile, jd)
+    descriptions = {
+        **{f"work:{index}": item.summary for index, item in enumerate(profile.work_experience, 1)},
+        **{f"project:{index}": item.summary for index, item in enumerate(profile.projects, 1)},
+    }
     confirmed = normalize_skills(jd.matched_skills) if jd else {}
     minimums = {
         "technical": 1,
@@ -448,6 +520,7 @@ def validate_questions(
                         not normalize_text(text).startswith("how would you ") or PAST_EXPERIENCE_CUE.search(text)
                     ):
                         raise AnalysisOutputError(f"{stage} returned a question that assumes an unconfirmed JD skill.")
+                validate_experience_premise(text, reference, fact, descriptions, resume_text, project_name, stage)
 
                 # Context is presentation only and must not bypass duplicate detection.
                 core = text.removeprefix(f"Project context: {project_name}. ")
