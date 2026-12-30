@@ -82,6 +82,7 @@ def docx_bytes(*paragraphs, with_table=False):
 
 @pytest.fixture(autouse=True)
 def prevent_real_requests(monkeypatch):
+    monkeypatch.setenv("GROQ_PACING_ENABLED", "false")
     def forbidden(*args, **kwargs):
         pytest.fail("This test attempted a real LLM or HTTP request.")
 
@@ -401,7 +402,7 @@ def test_provider_failure_classification(
 
 
 @pytest.mark.parametrize(("model", "expected"), [
-    (None, "llama-3.3-70b-versatile"),
+    (None, "openai/gpt-oss-120b"),
     ("  alternate-model  ", "alternate-model"),
 ])
 def test_configurable_groq_model(fake_credentials, monkeypatch, model, expected):

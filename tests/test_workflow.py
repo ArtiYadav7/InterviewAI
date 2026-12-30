@@ -91,6 +91,7 @@ NO_EDITS = {"edits": []}
 
 @pytest.fixture(autouse=True)
 def block_real_llm_calls(monkeypatch):
+    monkeypatch.setenv("GROQ_PACING_ENABLED", "false")
     def unexpected_call(*args, **kwargs):
         pytest.fail("Tests must mock the LLM and must not make real HTTP requests.")
 

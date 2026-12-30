@@ -1,0 +1,6 @@
+[theme]
+primaryColor = "#2867B8"
+font = "sans-serif"
+
+[theme.dark]
+primaryColor = "#75ACF4"
